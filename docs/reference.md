@@ -291,7 +291,8 @@ meddelanden till en redan arbetande agent ändrar inte dess pågående modell.
 ## Isolerat arbete med Git worktree
 
 Efter mappval/import visas **Setup → Git worktree** när mappen tillhör ett Git-repo.
-**Isolated worktree** är på som standard. **Base branch** öppnar en lista med
+Den aktuella checkouten är standard. **Isolated worktree** är ett aktivt val för
+parallella branches och kontexter. **Base branch** öppnar en lista med
 `main` överst, följd av andra branches. Klick eller Enter väljer; Esc avbryter.
 Välj **Base branch** (tomt betyder
 repoets aktuella incheckade HEAD) och skicka sedan uppgiften. Första meddelandet

@@ -153,7 +153,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.thread(tid)["items"][-1]["text"], "Background work completed")
         self.assertEqual(restored.data["tasks"][0]["status"], "completed")
 
-    async def test_planned_task_carries_setup_into_its_agent_and_worktree(self):
+    async def test_planned_task_carries_setup_and_uses_current_checkout_by_default(self):
         self.service.state.data["projectProfiles"] = {str(self.repo.resolve()): {"config": {"devPort": "5173"}}}
         task = await self.service.dispatch({"action": "plan", "repo": str(self.repo), "title": "Configured task", "prompt": "Do work"})
         await self.service.dispatch({"action": "agent_setup", "scope": "agent", "target": "task:" + task["id"],
@@ -166,7 +166,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(effective["testPort"], "5181")
         self.assertEqual(effective["acceptance"], "Keep keyboard access")
         self.assertEqual(effective["effort"], "high")
-        self.assertNotEqual(t["cwd"], str(self.repo))
+        self.assertEqual(Path(t["cwd"]), self.repo.resolve())
+
+    async def test_explicit_worktree_start_remains_isolated(self):
+        task = await self.service.dispatch({"action": "plan", "repo": str(self.repo), "title": "Isolated", "prompt": "Do work"})
+        await self.service.dispatch({"action": "start", "taskId": task["id"], "workspace": "worktree"})
+        t = self.service.state.thread(task["threadId"])
+        self.assertNotEqual(Path(t["cwd"]), self.repo.resolve())
+        self.assertTrue(Path(t["cwd"]).is_dir())
 
 
 if __name__ == "__main__":

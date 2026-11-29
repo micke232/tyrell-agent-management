@@ -24,7 +24,7 @@ from .processes import inventory, choose_port
 from .handoff import prepare as prepare_handoff
 from .workspace_changes import git_bytes, changes as workspace_changes
 from .files_view import workspace_root
-from .checkout_delivery import deliver as deliver_checkout, is_delivery_instruction
+from .checkout_delivery import deliver as deliver_checkout, is_delivery_instruction, is_worktree_instruction
 from urllib.parse import urlparse
 from .copilot_runtime import CopilotRuntime
 from .opencode_runtime import OpenCodeRuntime
@@ -104,6 +104,12 @@ class Service:
 
     def is_copilot(self, tid):
         return (self.state.data["threads"].get(tid) or self.state.data["archived"].get(tid) or {}).get("provider") == "copilot"
+
+    def checkout_users(self, destination, exclude=None):
+        destination = Path(destination).resolve()
+        return [t.get("name") or tid for tid, t in self.state.data["threads"].items()
+                if tid != exclude and not t.get("agentWorktree")
+                and Path(workspace_root(t)).resolve() == destination]
 
     def is_external(self, tid):
         return (self.state.data["threads"].get(tid) or self.state.data["archived"].get(tid) or {}).get("provider") in ("copilot", "opencode")
@@ -857,7 +863,16 @@ class Service:
                 self.state.save()
                 try:
                     if not task.get("cwd"):
-                        task.update(await create_worktree(task["repo"], self.directory / "worktrees", task["id"], task["title"]))
+                        settings = effective_config(self.state.data, "task:" + task["id"])
+                        use_worktree = req.get("workspace") == "worktree" or (req.get("workspace") is None and settings["useWorktree"])
+                        if use_worktree:
+                            task.update(await create_worktree(task["repo"], self.directory / "worktrees", task["id"], task["title"]))
+                        else:
+                            destination = Path(task["repo"]).expanduser().resolve()
+                            users = self.checkout_users(destination)
+                            if users:
+                                raise ValueError("The current checkout is already assigned to: " + ", ".join(users))
+                            task["cwd"] = str(destination)
                         self.state.save()
                     if not task.get("threadId"):
                         settings = effective_config(self.state.data, "task:" + task["id"])
@@ -919,11 +934,17 @@ class Service:
                         raise ValueError("Wait until the agent is ready before delivering its changes")
                     worktree = t.get("agentWorktree")
                     if not worktree:
-                        raise ValueError("This agent has no isolated worktree to deliver")
+                        raise ValueError("This agent already uses the current checkout")
+                    destination = str(Path(worktree["repo"]).resolve())
+                    users = self.checkout_users(destination, t["id"])
+                    if users:
+                        raise ValueError("The current checkout is already assigned to: " + ", ".join(users))
                     result = await asyncio.to_thread(deliver_checkout, worktree, self.directory / "delivery-backups")
                     records = await workspace_changes(result["destination"], result["baseCommit"])
                     t.update(checkoutDelivery=result, changedFiles=dict(records), filesSource="git",
-                             filesBase=result["baseCommit"], filesError="")
+                             filesBase=result["baseCommit"], filesError="", setupCwd=result["destination"],
+                             cwd=result["destination"])
+                    t["deliveredFromWorktree"] = t.pop("agentWorktree")
                     t.setdefault("items", []).append({"id": "delivery-user-" + result["id"],
                         "clientId": req.get("clientId"), "type": "userMessage", "text": req["text"]})
                     t["items"].append({"id": "delivery-" + result["id"], "type": "appNotice",
@@ -931,8 +952,36 @@ class Service:
                             len(result["paths"]), result["destination"], result["branch"], result["backup"])})
                     t["items"] = t["items"][-250:]
                     self.state.save()
-                    return {"delivery": result, "files": {"root": result["destination"],
+                    return {"delivery": result, "cwd": result["destination"], "files": {"root": result["destination"],
                         "records": dict(records), "base": result["baseCommit"], "error": ""}}
+                if is_worktree_instruction(req["text"]):
+                    t = self.state.thread(req["threadId"])
+                    if t.get("status", {}).get("type") == "active":
+                        raise ValueError("Wait until the agent is ready before moving its workspace")
+                    if t.get("agentWorktree"):
+                        raise ValueError("This agent already uses an isolated worktree")
+                    source = Path(workspace_root(t)).resolve()
+                    repo = Path(await git("-C", str(source), "rev-parse", "--show-toplevel")).resolve()
+                    base = await git("-C", str(repo), "rev-parse", "HEAD")
+                    created = await create_worktree(repo, self.directory / "worktrees", str(uuid.uuid4()),
+                                                    t.get("name") or "agent", base, detached=True)
+                    try:
+                        transfer = {"cwd": str(repo), "repo": str(repo), "destination": created["cwd"],
+                                    "baseCommit": base, "allowDetached": True}
+                        result = await asyncio.to_thread(deliver_checkout, transfer, self.directory / "delivery-backups")
+                    except Exception:
+                        await git("-C", str(repo), "worktree", "remove", "--force", created["cwd"])
+                        raise
+                    created["root"] = created["cwd"]
+                    t.update(agentWorktree=created, setupCwd=created["cwd"], cwd=created["cwd"],
+                             checkoutDelivery=result, filesSource="git", filesBase=base)
+                    records = await workspace_changes(created["cwd"], base)
+                    t["changedFiles"] = dict(records)
+                    t.setdefault("items", []).append({"id": "move-worktree-" + result["id"], "type": "appNotice",
+                        "text": "Moved this session to an isolated worktree: " + created["cwd"]})
+                    self.state.save()
+                    return {"workspaceMove": result, "cwd": created["cwd"], "files": {"root": created["cwd"],
+                        "records": dict(records), "base": base, "error": ""}}
                 return await self.send_message(req["threadId"], req["text"], req.get("clientId"), req.get("intervention", False))
         if action == "interrupt":
             tid = req["threadId"]

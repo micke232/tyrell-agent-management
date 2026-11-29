@@ -90,8 +90,10 @@ def main():
     plan.add_argument("--repo", required=True)
     plan.add_argument("--title", required=True)
     plan.add_argument("prompt")
-    start = sub.add_parser("start", help="Start a planned task in an isolated Git worktree")
+    start = sub.add_parser("start", help="Start a planned task in its configured workspace")
     start.add_argument("task_id")
+    start.add_argument("--local", action="store_true", help="Use the current checkout instead of an isolated worktree")
+    start.add_argument("--worktree", action="store_true", help="Use an isolated Git worktree")
     send = sub.add_parser("send", help="Send a message to a thread (steer if already active)")
     send.add_argument("thread_id")
     send.add_argument("message")
@@ -193,7 +195,10 @@ def main():
         elif args.command == "plan":
             result = request(directory, "plan", repo=args.repo, title=args.title, prompt=args.prompt)
         elif args.command == "start":
-            result = request(directory, "start", taskId=args.task_id)
+            if args.local and args.worktree:
+                raise ValueError("Choose either --local or --worktree")
+            result = request(directory, "start", taskId=args.task_id,
+                             workspace="local" if args.local else "worktree" if args.worktree else None)
         elif args.command == "send":
             result = request(directory, "send", threadId=args.thread_id, text=args.message)
         elif args.command == "select":

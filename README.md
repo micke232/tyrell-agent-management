@@ -60,7 +60,8 @@ flowchart TD
     class normal,review,branch human;
 ```
 
-1. Choose a Git repository in **Setup** and leave **Isolated worktree** enabled.
+1. Choose a Git repository in **Setup**. Current checkout is the default; enable
+   **Isolated worktree** when you need parallel branches or contexts.
 2. Select a **Base branch** and send the agent its task. The first message creates
    its worktree; later messages reuse it.
 3. Review the result in **Files**. Changes remain visible after the agent commits them.
@@ -105,6 +106,12 @@ skills automatically and are instructed to announce their use.
 Files defaults to uncommitted changes. Choose **Include branch commits** to view
 committed branch changes as well. Shared workspaces are identified because a Git
 diff cannot attribute edits to an individual agent.
+
+Use ordinary prompts such as **“Move to my normal checkout and continue there”**
+or **“Move the work to an isolated worktree.”** Tyrell performs the transfer as a
+validated transaction with conflict checks, a recovery backup, verification and
+rollback. The same thread, history and plan continue in the new workspace. CLI
+users can choose explicitly with `tyrell start TASK_ID --local` or `--worktree`.
 
 ### Deliver changes directly to your checkout
 

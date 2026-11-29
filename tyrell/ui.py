@@ -428,11 +428,17 @@ class Dashboard:
                         self.view, self.focus = "files", "history"
                         self.files.picker = self.files.detail = None
                         self.files.index = self.files.scroll = 0
-                        self.wizard = {"kind": "continue_checkout", "threadId": params["threadId"],
-                                       "label": "Delivered · Enter continues this session in your checkout"}
-                        self.buffer = "Continue in checkout"
-                        self.cursor = len(self.buffer)
-                        self.notice = "Changes delivered · Files shows the result · Enter continues this session in the checkout"
+                        thread = self.data.get("threads", {}).get(params["threadId"], {})
+                        thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
+                        thread.pop("agentWorktree", None)
+                        self.notice = "Changes delivered · Session continues in the current checkout"
+                    if result.get("workspaceMove"):
+                        self.files.locations[key] = result["files"]
+                        thread = self.data.get("threads", {}).get(params["threadId"], {})
+                        thread.update(cwd=result["cwd"], setupCwd=result["cwd"],
+                                      agentWorktree={"cwd": result["cwd"]})
+                        self.view, self.focus = "files", "history"
+                        self.notice = "Session continues in an isolated worktree"
                 if action == "continue_checkout":
                     key = "thread:" + result["threadId"]
                     thread = self.data.get("threads", {}).get(result["threadId"], {})
@@ -448,7 +454,7 @@ class Dashboard:
                                "prepare_review": "Local review requested · see Chat for the result", "respond": "Response sent", "interrupt": "Interrupt requested", "select": "Chat selected · Tab changes focus",
                                "app_settings": "Settings saved", "copilot_host": "GitHub host saved", "agent_setup": "Setup saved · applies to your next message", "setup_import": "Project profile imported",
                                "continue_checkout": self.notice}
-                if not (action == "send" and result.get("delivery")):
+                if not (action == "send" and (result.get("delivery") or result.get("workspaceMove"))):
                     self.notice = notices.get(action, "Done")
                 if action in ("create_agent", "handoff"):
                     self.data.setdefault("threads", {})[result["threadId"]] = result["thread"]
@@ -840,7 +846,7 @@ class Dashboard:
         if next_config.get("model"):
             model += " → " + next_config["model"] + " / " + (next_config.get("effort") or "default")
         if self.selected and self.selected.startswith("task:"):
-            model = "PLANNED · /start creates a separate worktree"
+            model = "PLANNED · /start uses the configured workspace"
         elif self.browse in ("archive", "hidden"):
             model = ("ARCHIVED" if self.browse == "archive" else "HIDDEN") + " · /restore restores this agent"
         self.put(screen, 4, x, model, width, s["accent"])

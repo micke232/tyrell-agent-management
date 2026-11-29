@@ -13,14 +13,24 @@ from pathlib import Path
 
 DELIVERY_PATTERNS = (
     r"\bdeliver changes to checkout\b",
+    r"\bflytta till min vanliga checkout(?: och fortsätt där)?\b",
     r"\b(?:lägg in|applicera|leverera|för över|flytta) (?:de här |agentens |mina )?ändringar(?:na)? (?:lokalt )?(?:till|i|på) (?:min|den|min vanliga|den vanliga) (?:branch|branchen|checkout)\b",
     r"\b(?:apply|deliver|transfer|move) (?:the |these |my |agent )?changes (?:locally )?(?:to|into|in) (?:my|the|my normal|the normal) (?:branch|checkout)\b",
+)
+WORKTREE_PATTERNS = (
+    r"\b(?:flytta|för över) (?:arbetet|ändringarna|sessionen) till en isolerad worktree\b",
+    r"\b(?:move|transfer) (?:the )?(?:work|changes|session) to an isolated worktree\b",
 )
 
 
 def is_delivery_instruction(text):
     normalized = " ".join(str(text).casefold().split())
     return any(re.search(pattern, normalized) for pattern in DELIVERY_PATTERNS)
+
+
+def is_worktree_instruction(text):
+    normalized = " ".join(str(text).casefold().split())
+    return any(re.search(pattern, normalized) for pattern in WORKTREE_PATTERNS)
 
 
 def _git(cwd, *args, text=True):
@@ -150,7 +160,7 @@ def _restore_entry(backup_path, destination, entry):
 def deliver(worktree, backup_root):
     """Apply source changes to its registered checkout or leave it untouched."""
     source = _root(worktree["cwd"])
-    destination = Path(worktree["repo"]).resolve()
+    destination = Path(worktree.get("destination") or worktree["repo"]).resolve()
     base = worktree.get("baseCommit")
     if not base:
         raise ValueError("The agent worktree has no recorded base commit")
@@ -158,9 +168,12 @@ def deliver(worktree, backup_root):
         raise ValueError("The registered checkout is no longer the repository root")
     if source == destination or _common(source) != _common(destination):
         raise ValueError("The agent worktree and registered checkout are not from the same repository")
-    branch = _git(destination, "symbolic-ref", "--quiet", "--short", "HEAD")
-    if not branch:
-        raise ValueError("The registered checkout must be on a branch")
+    try:
+        branch = _git(destination, "symbolic-ref", "--quiet", "--short", "HEAD")
+    except ValueError:
+        if not worktree.get("allowDetached"):
+            raise ValueError("The registered checkout must be on a branch")
+        branch = None
     _git(source, "cat-file", "-e", base + "^{commit}")
     _git(destination, "merge-base", "--is-ancestor", base, "HEAD")
     destination_head = _git(destination, "rev-parse", "HEAD")
@@ -197,7 +210,8 @@ def deliver(worktree, backup_root):
         changed = [name for name in paths if _entry(destination / name) != before[name]]
         if changed:
             raise ValueError("Checkout changed while the delivery was being prepared: " + ", ".join(changed[:10]))
-        if (_git(destination, "symbolic-ref", "--quiet", "--short", "HEAD") != branch
+        current_branch = _git(destination, "rev-parse", "--abbrev-ref", "HEAD")
+        if ((current_branch if current_branch != "HEAD" else None) != branch
                 or _git(destination, "rev-parse", "HEAD") != destination_head):
             raise ValueError("The checkout branch or commit changed while the delivery was being prepared")
         for name in _ordered(paths, desired):
@@ -205,7 +219,8 @@ def deliver(worktree, backup_root):
         failed = [name for name in paths if _entry(destination / name) != desired[name]]
         if failed:
             raise ValueError("Delivered files did not match the agent workspace: " + ", ".join(failed[:10]))
-        if (_git(destination, "symbolic-ref", "--quiet", "--short", "HEAD") != branch
+        current_branch = _git(destination, "rev-parse", "--abbrev-ref", "HEAD")
+        if ((current_branch if current_branch != "HEAD" else None) != branch
                 or _git(destination, "rev-parse", "HEAD") != destination_head):
             raise ValueError("The checkout branch or commit changed during delivery")
     except Exception as error:
