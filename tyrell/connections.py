@@ -6,6 +6,7 @@ import os
 import shutil
 import time
 from pathlib import Path
+from .owned_processes import stop_group
 from urllib.parse import urlparse
 from .quotas import copilot_quota, quota_label, quota_badge
 
@@ -50,6 +51,7 @@ class CopilotProbe:
 
     def __init__(self):
         self.process = None
+        self.owner = None
         self.sequence = 0
 
     async def start(self, executable, cwd, host=None):
@@ -60,7 +62,10 @@ class CopilotProbe:
         self.process = await asyncio.create_subprocess_exec(
             executable, "--headless", "--stdio", "--no-auto-update", "--log-level", "none",
             cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL)
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+
+        if self.owner:
+            await self.owner.register(self.process)
 
     async def send(self, message):
         payload = json.dumps(message).encode("utf-8")
@@ -103,17 +108,10 @@ class CopilotProbe:
         process, self.process = self.process, None
         if process is None:
             return
-        if process.stdin:
-            process.stdin.close()
-        if process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                process.terminate()
-        try:
-            await asyncio.wait_for(process.communicate(), 3)
-        except asyncio.TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-            await process.communicate()
+        if self.owner:
+            await self.owner.cleanup(process.pid)
+        await stop_group(process)
+        await process.communicate()
 
 
 class CopilotConnection:
@@ -124,9 +122,10 @@ class CopilotConnection:
         self.status = {"name": "Copilot", "status": state, "connected": state == "connected",
                        "models": [], "checkedAt": time.time(), **details}
 
-    async def run(self, stop, directory, expected_host=lambda: None):
+    async def run(self, stop, directory, expected_host=lambda: None, owner=None):
         while not stop.is_set():
             probe = CopilotProbe()
+            probe.owner = owner
             try:
                 executable = copilot_executable()
                 if not executable:

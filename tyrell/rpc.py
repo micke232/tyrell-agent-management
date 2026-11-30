@@ -4,6 +4,7 @@ import contextlib
 import json
 
 from .websocket import WebSocket
+from .owned_processes import stop_group
 
 
 class RpcError(RuntimeError):
@@ -11,7 +12,8 @@ class RpcError(RuntimeError):
 
 
 class Rpc:
-    def __init__(self, command, on_event, on_request, env=None):
+    def __init__(self, command, on_event, on_request, env=None, owner=None):
+        self.owner = owner
         self.command = command
         self.env = env
         self.on_event = on_event
@@ -27,7 +29,9 @@ class Rpc:
     async def connect(self):
         self.process = await asyncio.create_subprocess_exec(
             *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024, env=self.env)
+            stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024, env=self.env, start_new_session=True)
+        if self.owner:
+            await self.owner.register(self.process)
         self.stderr_task = asyncio.create_task(self.read_stderr())
         if "proxy" in self.command:
             self.websocket = WebSocket(self.process.stdout, self.process.stdin)
@@ -61,12 +65,20 @@ class Rpc:
         future = asyncio.get_running_loop().create_future()
         self.pending[rid] = future
         try:
-            await self.send({"id": rid, "method": method, "params": params})
-            return await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
+            async def exchange():
+                await self.send({"id": rid, "method": method, "params": params})
+                return await future
+            return await asyncio.wait_for(exchange(), timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as error:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.send({"method": "$/cancelRequest", "params": {"id": rid}}), 1)
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise RpcError("Codex timed out for " + method + ". Check status before retrying; it may have been accepted.")
         finally:
             self.pending.pop(rid, None)
+            if future.done() and not future.cancelled():
+                future.exception()
 
     async def read_stderr(self):
         while True:
@@ -102,15 +114,9 @@ class Rpc:
                     f.set_exception(RpcError("Codex server disconnected. " + self.stderr[-500:]))
 
     async def close(self):
-        if self.process and self.process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                self.process.terminate()  # Only our own child, never a shared daemon.
-            try:
-                await asyncio.wait_for(self.process.wait(), 3)
-            except asyncio.TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    self.process.kill()
-                await self.process.wait()
+        if self.process and self.owner:
+            await self.owner.cleanup(self.process.pid)
+        await stop_group(self.process)
         for task in (self.reader_task, self.stderr_task):
             if task and not task.done():
                 task.cancel()

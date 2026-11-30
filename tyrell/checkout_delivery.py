@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import time
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -57,8 +58,6 @@ def _changed_paths(source, base):
     raw = _git(source, "diff", "--name-only", "-z", "--no-renames", base, "--", text=False)
     untracked = _git(source, "ls-files", "--others", "--exclude-standard", "-z", text=False)
     names = {os.fsdecode(value) for value in (raw + untracked).split(b"\0") if value}
-    if not names:
-        raise ValueError("The agent workspace has no changes to deliver")
     for name in names:
         candidate = Path(name)
         if candidate.is_absolute() or ".." in candidate.parts:
@@ -117,19 +116,45 @@ def _ordered(paths, entries):
 
 
 def _copy_entry(source, destination, expected):
-    _remove(destination)
     if expected["kind"] == "missing":
+        _remove(destination)
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
     if expected["kind"] == "symlink":
-        destination.symlink_to(os.readlink(source))
+        temporary = destination.parent / ('.tyrell-' + uuid.uuid4().hex)
+        try:
+            temporary.symlink_to(os.readlink(source))
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
     elif expected["kind"] == "file":
-        shutil.copyfile(source, destination, follow_symlinks=False)
-        destination.chmod(0o755 if expected["executable"] else 0o644)
+        _atomic_copy(source, destination)
     elif expected["kind"] == "directory":
         destination.mkdir(parents=True, exist_ok=True)
     else:
         raise ValueError("Special files cannot be delivered: " + str(source))
+
+
+def _atomic_copy(source, destination):
+    fd, name = tempfile.mkstemp(prefix='.tyrell-', dir=destination.parent)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        shutil.copy2(source, temporary, follow_symlinks=False)
+        with temporary.open('rb') as stream:
+            os.fsync(stream.fileno())
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _write_manifest(backup, manifest):
+    temporary = backup / 'manifest.tmp'
+    with temporary.open('w') as stream:
+        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(backup / 'manifest.json')
 
 
 def _backup_entry(path, backup_path, entry):
@@ -157,7 +182,7 @@ def _restore_entry(backup_path, destination, entry):
         raise ValueError("Cannot restore a non-file backup: " + str(destination))
 
 
-def deliver(worktree, backup_root):
+def deliver(worktree, backup_root, delivery_id=None):
     """Apply source changes to its registered checkout or leave it untouched."""
     source = _root(worktree["cwd"])
     destination = Path(worktree.get("destination") or worktree["repo"]).resolve()
@@ -177,7 +202,27 @@ def deliver(worktree, backup_root):
     _git(source, "cat-file", "-e", base + "^{commit}")
     _git(destination, "merge-base", "--is-ancestor", base, "HEAD")
     destination_head = _git(destination, "rev-parse", "HEAD")
+    if _git(source, 'rev-parse', 'HEAD') != destination_head:
+        raise ValueError('Workspace HEAD revisions differ; reconcile branches before transferring changes')
+    base = destination_head
     paths = _changed_paths(source, base)
+    accepted = None
+    if worktree.get('acceptedBaseline'):
+        previous = json.loads((Path(worktree['acceptedBaseline']) / 'manifest.json').read_text())
+        if str(destination) not in (previous['source'], previous['destination']):
+            raise ValueError('Previous delivery does not belong to this checkout')
+        accepted = {e['path']: e['desired'] for e in previous['paths']}
+        actual = set(_changed_paths(destination, base))
+        stage_hash = hashlib.sha256(_git(destination, 'diff', '--cached', '--binary', '--full-index', base, '--', text=False)).hexdigest()
+        if (actual - set(accepted) or stage_hash != previous.get('stagedHash')
+                or any(_entry(destination / n) != e for n, e in accepted.items())):
+            raise ValueError('The previous workspace has new local changes; refusing to overwrite them')
+        paths = sorted(set(paths) | set(accepted))
+    # Never follow an intermediate symlink out of either workspace.
+    for name in paths:
+        for root in (source, destination):
+            if any(p.is_symlink() for p in (root / name).parents if p != root and root in p.parents):
+                raise ValueError("A changed path has a symbolic-link parent: " + name)
     desired = {name: _entry(source / name) for name in paths}
     unsupported = [name for name, entry in desired.items() if entry["kind"] == "special"]
     if unsupported:
@@ -187,24 +232,39 @@ def deliver(worktree, backup_root):
                     if parent != destination and destination in parent.parents}
     absent_parents = {parent for parent in parent_paths if not parent.exists()}
     base_entries = {name: _base_entry(source, base, name) for name in paths}
-    conflicts = [name for name in paths if before[name] != base_entries[name] and before[name] != desired[name]]
+    conflicts = [name for name in paths if before[name] != base_entries[name] and before[name] != desired[name]
+                 and (accepted is None or before[name] != accepted.get(name))]
     if conflicts:
         raise ValueError("Delivery would overwrite conflicting checkout changes: " + ", ".join(conflicts[:10]))
+    dirty = _git(destination, "status", "--porcelain", "--untracked-files=all")
+    if dirty and accepted is None:
+        raise ValueError("The destination has local changes; move them aside before changing workspace")
+    index_path = Path(_git(destination, "rev-parse", "--git-path", "index"))
+    if not index_path.is_absolute():
+        index_path = destination / index_path
+    index_before = index_path.read_bytes() if index_path.exists() else None
+    staged = _git(source, "diff", "--cached", "--binary", "--full-index", base, "--", text=False)
 
-    delivery_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
+    delivery_id = delivery_id or time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     backup = Path(backup_root) / delivery_id
     files = backup / "files"
     backup_files = {name: files / hashlib.sha256(os.fsencode(name)).hexdigest() for name in paths}
     backup.mkdir(parents=True, mode=0o700)
     manifest = {"id": delivery_id, "createdAt": time.time(), "source": str(source),
                 "destination": str(destination), "branch": branch, "destinationHead": destination_head,
-                "baseCommit": base,
+                "baseCommit": base, "phase": "preparing", "stagedHash": hashlib.sha256(staged).hexdigest(),
                 "paths": [{"path": name, "before": before[name], "desired": desired[name],
                            "backupObject": str(backup_files[name].relative_to(backup)) if before[name]["kind"] != "missing" else None}
                           for name in paths]}
-    (backup / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2))
+    _write_manifest(backup, manifest)
+    manifest.update(indexPath=str(index_path), indexExisted=index_before is not None,
+                    absentParents=[str(p) for p in absent_parents])
+    if index_before is not None:
+        (backup / "index").write_bytes(index_before)
+    _write_manifest(backup, manifest)
     for name in paths:
         _backup_entry(destination / name, backup_files[name], before[name])
+    mutated = False
     try:
         # Recheck after backup to close the validation/write race window.
         changed = [name for name in paths if _entry(destination / name) != before[name]]
@@ -214,8 +274,25 @@ def deliver(worktree, backup_root):
         if ((current_branch if current_branch != "HEAD" else None) != branch
                 or _git(destination, "rev-parse", "HEAD") != destination_head):
             raise ValueError("The checkout branch or commit changed while the delivery was being prepared")
+        manifest["phase"] = "applying"
+        _write_manifest(backup, manifest)
         for name in _ordered(paths, desired):
+            mutated = True
             _copy_entry(source / name, destination / name, desired[name])
+        if staged:
+            # Replace the destination index through a temporary Git index. This
+            # preserves staged/unstaged separation without reset or checkout.
+            index_env = dict(os.environ, GIT_INDEX_FILE=str(backup / 'new-index'))
+            subprocess.run(['git', '-C', str(destination), 'read-tree', base], env=index_env, check=True, capture_output=True)
+            applied = subprocess.run(["git", "-C", str(destination), "apply", "--cached", "--binary", "-"],
+                                     input=staged, capture_output=True, env=index_env)
+            if applied.returncode:
+                raise ValueError("Staged changes could not be transferred")
+            _atomic_copy(backup / 'new-index', index_path)
+        elif accepted is not None:
+            index_env = dict(os.environ, GIT_INDEX_FILE=str(backup / 'new-index'))
+            subprocess.run(['git', '-C', str(destination), 'read-tree', base], env=index_env, check=True, capture_output=True)
+            _atomic_copy(backup / 'new-index', index_path)
         failed = [name for name in paths if _entry(destination / name) != desired[name]]
         if failed:
             raise ValueError("Delivered files did not match the agent workspace: " + ", ".join(failed[:10]))
@@ -223,20 +300,38 @@ def deliver(worktree, backup_root):
         if ((current_branch if current_branch != "HEAD" else None) != branch
                 or _git(destination, "rev-parse", "HEAD") != destination_head):
             raise ValueError("The checkout branch or commit changed during delivery")
-    except Exception as error:
-        rollback_errors = []
-        for name in _ordered(paths, before):
-            try:
-                _restore_entry(backup_files[name], destination / name, before[name])
-            except Exception as rollback_error:
-                rollback_errors.append(name + ": " + str(rollback_error))
-        for parent in sorted(absent_parents, key=lambda path: len(path.parts), reverse=True):
-            try:
-                parent.rmdir()
-            except OSError:
-                pass
-        if rollback_errors:
-            raise RuntimeError(str(error) + "; rollback also failed: " + "; ".join(rollback_errors)) from error
+    except Exception:
+        if mutated:
+            rollback({'backup': str(backup)})
         raise
     return {"id": delivery_id, "source": str(source), "destination": str(destination),
             "branch": branch, "baseCommit": base, "backup": str(backup), "paths": paths}
+
+
+def rollback(result):
+    """Restore the destination if provider reconfiguration fails after delivery."""
+    backup = Path(result['backup'])
+    if not (backup / 'manifest.json').exists():
+        return
+    manifest = json.loads((backup / 'manifest.json').read_text())
+    if manifest.get('phase') == 'preparing':
+        return
+    destination = Path(manifest['destination'])
+    entries = {entry['path']: entry for entry in manifest['paths']}
+    for name, entry in entries.items():
+        if _entry(destination / name) not in (entry['before'], entry['desired']):
+            raise RuntimeError('Workspace changed externally; recovery backup retained: ' + str(backup))
+    for name in _ordered(entries, {n: e['before'] for n, e in entries.items()}):
+        entry = entries[name]
+        obj = backup / entry['backupObject'] if entry['backupObject'] else backup / 'absent'
+        _restore_entry(obj, destination / name, entry['before'])
+    index = Path(manifest['indexPath'])
+    if manifest['indexExisted']:
+        index.write_bytes((backup / 'index').read_bytes())
+    else:
+        index.unlink(missing_ok=True)
+    for parent in sorted(manifest['absentParents'], key=len, reverse=True):
+        try:
+            Path(parent).rmdir()
+        except OSError:
+            pass

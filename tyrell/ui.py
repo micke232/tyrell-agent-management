@@ -321,6 +321,7 @@ class Dashboard:
         if action == "send":
             client_id = params.setdefault("clientId", str(uuid.uuid4()))
             thread = self.data.get("threads", {}).get(params["threadId"], {})
+            params.setdefault("wasActive", thread.get("status", {}).get("type") == "active")
             items = self.display_items(thread)
             self.pending_messages[client_id] = {"id": client_id, "clientId": client_id,
                 "threadId": params["threadId"], "type": "userMessage", "text": params["text"],
@@ -336,6 +337,11 @@ class Dashboard:
             if pending["threadId"] != thread.get("id"):
                 continue
             if client_id in delivered:
+                # A local echo is not proof that the model has read the message.
+                # Preserve the transport acknowledgement, including uncertainty.  Decorate a copy so
+                # presentation state never leaks into the persisted provider item.
+                items = [{**item, "delivery": item.get("delivery") or "accepted"} if item.get("clientId") == client_id else item
+                         for item in items]
                 del self.pending_messages[client_id]
                 continue
             index = next((i + 1 for i, item in enumerate(items) if pending["afterId"] is not None and pending["afterId"] in (item.get("id"), item.get("clientId"))), 0 if pending["afterId"] is None else len(items))
@@ -419,7 +425,7 @@ class Dashboard:
                 if action == "send":
                     pending = self.pending_messages.get(params.get("clientId"))
                     if pending:
-                        pending["delivery"] = "delivered"
+                        pending["delivery"] = "steered" if params.get("wasActive") else "queued"
                     key = "thread:" + params["threadId"]
                     if self.drafts.get(key) == params["text"]:
                         self.drafts.pop(key, None)
@@ -432,13 +438,17 @@ class Dashboard:
                         thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
                         thread.pop("agentWorktree", None)
                         self.notice = "Changes delivered · Session continues in the current checkout"
-                    if result.get("workspaceMove"):
-                        self.files.locations[key] = result["files"]
-                        thread = self.data.get("threads", {}).get(params["threadId"], {})
-                        thread.update(cwd=result["cwd"], setupCwd=result["cwd"],
-                                      agentWorktree={"cwd": result["cwd"]})
-                        self.view, self.focus = "files", "history"
-                        self.notice = "Session continues in an isolated worktree"
+                if result.get("workspaceMove"):
+                    key = "thread:" + params["threadId"]
+                    self.files.locations[key] = result["files"]
+                    thread = self.data.get("threads", {}).get(params["threadId"], {})
+                    thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
+                    if result.get('mode') == 'worktree':
+                        thread['agentWorktree'] = {'cwd': result['cwd']}
+                    else:
+                        thread.pop('agentWorktree', None)
+                    self.view, self.focus = "files", "history"
+                    self.notice = "Workspace ready: " + result["cwd"]
                 if action == "continue_checkout":
                     key = "thread:" + result["threadId"]
                     thread = self.data.get("threads", {}).get(result["threadId"], {})

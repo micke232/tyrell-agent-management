@@ -10,7 +10,7 @@ from .files_view import record_changes
 def item_text(item):
     kind = item.get("type", "")
     if kind == "userMessage":
-        return "\n".join(c.get("text", "") for c in item.get("content", []))
+        return "\n".join(c.get("text", "") for c in item.get("content", [])) or item.get('text', '')
     if kind in ("agentMessage", "plan"):
         return item.get("text", "")
     if kind == "reasoning":
@@ -85,6 +85,7 @@ class State:
         if info.get("updatedAt"):
             t["lastActivity"] = max(t.get("lastActivity") or 0, info["updatedAt"])
         if history:
+            local_items = [i for i in t.get('items', []) if i.get('local')]
             turns = info.get("turns", [])
             if turns and t.get("planTurnId") != turns[-1]["id"]:
                 t.update(plan=[], planExplanation=None, planSource=None, estimate=None)
@@ -103,6 +104,8 @@ class State:
                     t["lastTurnStatus"] = turn.get("status")
                     t["lastCompletedTurnId"] = turn.get("id")
                     t["durationMs"] = turn.get("durationMs")
+            ids = {i['id'] for i in t['items']}
+            t['items'].extend(i for i in local_items if i['id'] not in ids)
         if t.get("status", {}).get("type") != "active":
             t["turnId"] = None
             if old_status == "active":
@@ -122,6 +125,9 @@ class State:
         if not text and item.get("type") not in ("agentMessage", "reasoning"):
             return
         value = {"id": item.get("id"), "type": item.get("type"), "text": text[-30000:]}
+        for field in ('status', 'delivery', 'local'):
+            if field in item:
+                value[field] = item[field]
         if item.get("clientId"):
             value["clientId"] = item["clientId"]
         items = thread.setdefault("items", [])
@@ -181,8 +187,9 @@ class State:
         if method == "turn/started":
             turn = p["turn"]
             t.update(turnId=turn["id"], startedAt=turn.get("startedAt") or time.time(), endedAt=None,
-                     status={"type": "active", "activeFlags": []}, activity="Working", plan=[],
-                     planTurnId=turn["id"], planExplanation=None, planSource=None, estimate=None, lastTurnStatus=None)
+                     status={"type": "active", "activeFlags": []}, activity="Working",
+                     lastTurnStatus=None, plan=[], planTurnId=turn["id"],
+                     planExplanation=None, planSource=None, estimate=None)
         elif method == "turn/completed":
             turn = p["turn"]
             t.update(turnId=None, endedAt=turn.get("completedAt") or time.time(),
@@ -192,6 +199,14 @@ class State:
                      activity=turn["status"])
             if turn.get("error"):
                 t["activity"] = turn["error"].get("message", "Turn failed")
+            t['planOutcome'] = turn['status']
+            for step in t.get('plan', []):
+                if step.get('status') in ('inProgress', 'in_progress'):
+                    step['status'] = 'pending'
+                    step['lastOutcome'] = turn['status']
+            for item in t.get('items', []):
+                if item.get('status') in ('running', 'inProgress', 'in_progress'):
+                    item['status'] = 'interrupted' if turn['status'] != 'completed' else 'completed'
             for key in list(self.requests):
                 if self.requests[key]["params"].get("threadId") == tid:
                     del self.requests[key]
@@ -199,6 +214,7 @@ class State:
                 if task.get("threadId") == tid and task["status"] == "running":
                     task["status"] = {"completed": "completed", "failed": "failed", "interrupted": "interrupted"}.get(turn["status"], "interrupted")
         elif method == "turn/plan/updated":
+            t.pop('planOutcome', None)
             t["plan"] = [{**step, "status": "inProgress" if step.get("status") == "in_progress" else step.get("status", "pending")} for step in p["plan"]]
             t["planSource"] = "native"
             t["planTurnId"] = p.get("turnId") or t.get("turnId")

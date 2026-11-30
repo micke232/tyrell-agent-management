@@ -1,6 +1,7 @@
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch, AsyncMock
 from pathlib import Path
 
 from tyrell.checkout_delivery import deliver, is_delivery_instruction, is_worktree_instruction
@@ -58,6 +59,7 @@ class WorkspaceHandoffTests(unittest.IsolatedAsyncioTestCase):
         (Path(worktree["cwd"]) / "tracked").write_text("agent")
         service = Service(self.root / "state", ["unused"])
         service.state.connected = True
+        service.bind_workspace = AsyncMock()
         thread = service.state.thread("thread")
         thread.update(name="Agent", managed=True, codexStorage="private", status={"type": "idle"}, cwd=worktree["cwd"], setupCwd=worktree["cwd"],
                       projectRoot=str(self.repo), agentWorktree=worktree,
@@ -70,3 +72,44 @@ class WorkspaceHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(thread["items"][0]["text"], "history")
         self.assertNotIn("agentWorktree", thread)
         self.assertEqual((self.repo / "tracked").read_text(), "agent")
+
+    async def test_wrong_repo_and_non_ancestor_base_are_rejected(self):
+        other = self.root / "other"; other.mkdir(); git(other, "init", "-b", "main")
+        git(other, "config", "user.name", "Test"); git(other, "config", "user.email", "test@example.invalid")
+        git(other, "commit", "--allow-empty", "-m", "other")
+        with self.assertRaisesRegex(ValueError, "same repository"):
+            deliver({"cwd": str(self.repo), "repo": str(other), "baseCommit": self.base}, self.root / "backups")
+        worktree = await create_worktree(self.repo, self.root / "worktrees", "base", "agent", self.base, detached=True)
+        with self.assertRaises(ValueError):
+            deliver({**worktree, "baseCommit": git(other, "rev-parse", "HEAD")}, self.root / "backups")
+
+    async def test_injected_apply_failure_rolls_destination_back(self):
+        worktree = await create_worktree(self.repo, self.root / "worktrees", "rollback", "agent", self.base, detached=True)
+        source = Path(worktree["cwd"]); (source / "tracked").write_text("agent"); (source / "new").write_text("new")
+        import tyrell.checkout_delivery as module
+        real, calls = module._copy_entry, []
+        def fail(source_path, destination, expected):
+            calls.append(destination)
+            if len(calls) == 2:
+                raise OSError("injected")
+            return real(source_path, destination, expected)
+        with patch.object(module, "_copy_entry", side_effect=fail), self.assertRaises(OSError):
+            deliver(worktree, self.root / "backups")
+        self.assertEqual((self.repo / "tracked").read_text(), "base")
+        self.assertFalse((self.repo / "new").exists())
+
+    async def test_second_writer_is_blocked_and_files_follow_new_workspace(self):
+        worktree = await create_worktree(self.repo, self.root / "worktrees", "owner", "agent", self.base, detached=True)
+        (Path(worktree["cwd"]) / "tracked").write_text("agent")
+        service = Service(self.root / "state", ["unused"]); service.state.connected = True
+        service.bind_workspace = AsyncMock()
+        owner = service.state.thread("owner"); owner.update(managed=True, codexStorage="private", name="Owner",
+            status={"type": "idle"}, cwd=str(self.repo), setupCwd=str(self.repo), projectRoot=str(self.repo))
+        mover = service.state.thread("mover"); mover.update(managed=True, codexStorage="private", name="Mover",
+            status={"type": "idle"}, cwd=worktree["cwd"], setupCwd=worktree["cwd"], projectRoot=str(self.repo), agentWorktree=worktree)
+        with self.assertRaisesRegex(ValueError, "already assigned"):
+            await service.dispatch({"action": "send", "threadId": "mover", "text": "Flytta till min vanliga checkout och fortsätt där"})
+        service.state.data["threads"].pop("owner")
+        result = await service.dispatch({"action": "send", "threadId": "mover", "text": "Flytta till min vanliga checkout och fortsätt där"})
+        self.assertEqual(Path(result["files"]["root"]), self.repo.resolve())
+        self.assertIn(str((self.repo / "tracked").resolve()), mover["changedFiles"])
