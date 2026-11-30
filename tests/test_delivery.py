@@ -25,13 +25,23 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(ui.buffer, "")
         ui.updates.put(("done", (action, {}, params)))
         ui.update()
-        self.assertEqual(ui.display_items(ui.current())[0]["delivery"], "delivered")
+        self.assertEqual(ui.display_items(ui.current())[0]["delivery"], "queued")
         self.assertNotIn("Message sent", ui.notice)
         ui.current()["items"] = [{"id": "server-id", "clientId": params["clientId"], "type": "userMessage", "text": "Hello agent"}]
         items = ui.display_items(ui.current())
         self.assertEqual(len(items), 1)
         self.assertFalse(ui.pending_messages)
-        self.assertIn("YOU · Delivered", timeline(items, 80, "chat", wrap, crop)[0]["text"])
+        self.assertIn("YOU · Accepted", timeline(items, 80, "chat", wrap, crop)[0]["text"])
+        self.assertNotIn("delivery", ui.current()["items"][0])
+
+    def test_active_send_receives_steering_acknowledgement(self):
+        ui = self.ui()
+        ui.current()["status"] = {"type": "active"}
+        ui.submit("send", threadId="t", text="one more thing")
+        action, params = ui.commands.get_nowait()
+        ui.updates.put(("done", (action, {}, params)))
+        ui.update()
+        self.assertEqual(ui.display_items(ui.current())[0]["delivery"], "steered")
 
     def test_repeated_identical_messages_are_matched_by_id_and_failure_is_visible(self):
         ui = self.ui()

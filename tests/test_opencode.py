@@ -46,6 +46,7 @@ class OpenCodeTests(unittest.IsolatedAsyncioTestCase):
         await git('init','-b','main',str(repo))
         await git('-C',str(repo),'-c','user.name=Fixture','-c','user.email=test@example.invalid','commit','--allow-empty','-m','initial')
         await self.s.dispatch({'action':'setup_import','path':str(repo),'target':'thread:'+t['id']})
+        await self.s.dispatch({'action':'agent_setup','scope':'agent','target':'thread:'+t['id'],'patch':{'useWorktree':True}})
         self.r.message=AsyncMock(return_value={})
         await self.s.dispatch({'action':'send','threadId':t['id'],'text':'Do work'})
         passed=self.r.message.call_args.args

@@ -1,5 +1,6 @@
 """Shared state events and bounded Git refresh for provider runtimes."""
 import asyncio
+import uuid
 from .workspace_changes import changes
 
 
@@ -41,8 +42,8 @@ class ProviderRuntime:
 
     def finish(self, tid, status):
         t = self.state.thread(tid)
-        if t.get("turnId"):
-            self.emit(tid, "turn/completed", turn={"id": t["turnId"], "status": status})
+        if t.get("turnId") or t.get('status', {}).get('type') == 'active':
+            self.emit(tid, "turn/completed", turn={"id": t.get("turnId") or str(uuid.uuid4()), "status": status})
             self.request_changes(tid)
 
     def refresh_waiting(self, tid):

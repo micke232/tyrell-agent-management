@@ -321,6 +321,7 @@ class Dashboard:
         if action == "send":
             client_id = params.setdefault("clientId", str(uuid.uuid4()))
             thread = self.data.get("threads", {}).get(params["threadId"], {})
+            params.setdefault("wasActive", thread.get("status", {}).get("type") == "active")
             items = self.display_items(thread)
             self.pending_messages[client_id] = {"id": client_id, "clientId": client_id,
                 "threadId": params["threadId"], "type": "userMessage", "text": params["text"],
@@ -336,6 +337,11 @@ class Dashboard:
             if pending["threadId"] != thread.get("id"):
                 continue
             if client_id in delivered:
+                # A local echo is not proof that the model has read the message.
+                # Preserve the transport acknowledgement, including uncertainty.  Decorate a copy so
+                # presentation state never leaks into the persisted provider item.
+                items = [{**item, "delivery": item.get("delivery") or "accepted"} if item.get("clientId") == client_id else item
+                         for item in items]
                 del self.pending_messages[client_id]
                 continue
             index = next((i + 1 for i, item in enumerate(items) if pending["afterId"] is not None and pending["afterId"] in (item.get("id"), item.get("clientId"))), 0 if pending["afterId"] is None else len(items))
@@ -419,7 +425,7 @@ class Dashboard:
                 if action == "send":
                     pending = self.pending_messages.get(params.get("clientId"))
                     if pending:
-                        pending["delivery"] = "delivered"
+                        pending["delivery"] = "steered" if params.get("wasActive") else "queued"
                     key = "thread:" + params["threadId"]
                     if self.drafts.get(key) == params["text"]:
                         self.drafts.pop(key, None)
@@ -428,11 +434,21 @@ class Dashboard:
                         self.view, self.focus = "files", "history"
                         self.files.picker = self.files.detail = None
                         self.files.index = self.files.scroll = 0
-                        self.wizard = {"kind": "continue_checkout", "threadId": params["threadId"],
-                                       "label": "Delivered · Enter continues this session in your checkout"}
-                        self.buffer = "Continue in checkout"
-                        self.cursor = len(self.buffer)
-                        self.notice = "Changes delivered · Files shows the result · Enter continues this session in the checkout"
+                        thread = self.data.get("threads", {}).get(params["threadId"], {})
+                        thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
+                        thread.pop("agentWorktree", None)
+                        self.notice = "Changes delivered · Session continues in the current checkout"
+                if result.get("workspaceMove"):
+                    key = "thread:" + params["threadId"]
+                    self.files.locations[key] = result["files"]
+                    thread = self.data.get("threads", {}).get(params["threadId"], {})
+                    thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
+                    if result.get('mode') == 'worktree':
+                        thread['agentWorktree'] = {'cwd': result['cwd']}
+                    else:
+                        thread.pop('agentWorktree', None)
+                    self.view, self.focus = "files", "history"
+                    self.notice = "Workspace ready: " + result["cwd"]
                 if action == "continue_checkout":
                     key = "thread:" + result["threadId"]
                     thread = self.data.get("threads", {}).get(result["threadId"], {})
@@ -448,7 +464,7 @@ class Dashboard:
                                "prepare_review": "Local review requested · see Chat for the result", "respond": "Response sent", "interrupt": "Interrupt requested", "select": "Chat selected · Tab changes focus",
                                "app_settings": "Settings saved", "copilot_host": "GitHub host saved", "agent_setup": "Setup saved · applies to your next message", "setup_import": "Project profile imported",
                                "continue_checkout": self.notice}
-                if not (action == "send" and result.get("delivery")):
+                if not (action == "send" and (result.get("delivery") or result.get("workspaceMove"))):
                     self.notice = notices.get(action, "Done")
                 if action in ("create_agent", "handoff"):
                     self.data.setdefault("threads", {})[result["threadId"]] = result["thread"]
@@ -840,7 +856,7 @@ class Dashboard:
         if next_config.get("model"):
             model += " → " + next_config["model"] + " / " + (next_config.get("effort") or "default")
         if self.selected and self.selected.startswith("task:"):
-            model = "PLANNED · /start creates a separate worktree"
+            model = "PLANNED · /start uses the configured workspace"
         elif self.browse in ("archive", "hidden"):
             model = ("ARCHIVED" if self.browse == "archive" else "HIDDEN") + " · /restore restores this agent"
         self.put(screen, 4, x, model, width, s["accent"])

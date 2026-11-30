@@ -242,6 +242,11 @@ class SetupForm:
         row("Choose folder…", "import", "Select a directory to discover package.json scripts, ports and agent instructions.")
         if self.scope == "agent" and (ui.selected or "").startswith("thread:"):
             row("Hand over to another agent…", "handoff", "F6 · Copies Git changes and recent context into a separate worktree; review before starting.", "accent")
+            entity = target_entity(data, ui.selected)
+            row("Move to current checkout" if entity.get('agentWorktree') else "Move to isolated worktree",
+                "workspace:local" if entity.get('agentWorktree') else "workspace:worktree",
+                "Transfer uncommitted changes and keep the same conversation. Conflicts block the move.", "accent")
+
         if self.scope == "agent" and target_entity(data, ui.selected).get("provider") == "copilot":
             row("Verify GHE repository access", "verify_repository", "Read remote HEAD via Git HTTPS using existing credentials. No clone or remote changes.", "accent")
         row("Preview agent instructions", "preview", "Review the effective settings and the instructions attached to your next message.")
@@ -391,6 +396,9 @@ class SetupForm:
         data, params, config, raw = self.context(ui)
         if action == "verify_repository":
             ui.submit("verify_repository", threadId=target_entity(data, ui.selected)["id"])
+            return
+        if action.startswith('workspace:'):
+            ui.submit('workspace_move', threadId=target_entity(data, ui.selected)['id'], mode=action.split(':')[1])
             return
         if action == "handoff":
             ui.begin_handoff()

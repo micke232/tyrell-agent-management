@@ -82,7 +82,8 @@ skrivs inte om. Agentinställningar följer agenten genom arkivering/återställ
 
 ## Git worktree
 
-Git-projekt får **Isolated worktree** på som standard. **Base branch** väljer
+Git-projekt använder den aktuella checkouten som standard. Slå på **Isolated worktree**
+för parallella branches eller kontexter. **Base branch** väljer
 startpunkt innan första uppgiften. Varje agent får egen arbetsmapp och återanvänder
 den över meddelanden. En ny agent ger ett separat branchsammanhang.
 

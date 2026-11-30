@@ -62,12 +62,20 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         future = asyncio.get_running_loop().create_future()
         self.pending[rid] = future
         try:
-            await self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-            return await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
+            async def exchange():
+                await self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+                return await future
+            return await asyncio.wait_for(exchange(), timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as error:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": rid}}), 1)
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise CopilotRequestUncertain("Copilot request timed out; inspect the agent before retrying")
         finally:
             self.pending.pop(rid, None)
+            if future.done() and not future.cancelled():
+                future.exception()
 
     async def read(self):
         try:
@@ -106,6 +114,11 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         method, p = message["method"], message.get("params", {})
         tid = "copilot-" + str(p.get("sessionId", ""))
         if tid not in self.sessions:
+            orphan = self.state.data["threads"].get(tid)
+            if orphan and orphan.get("status", {}).get("type") == "active":
+                self.finish(tid, "interrupted")
+                orphan["activity"] = "Orphaned Copilot turn detected and stopped"
+                self.state.dirty = True
             if "id" in message:
                 await self.send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Unknown session"}})
             return
@@ -127,6 +140,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
 
     def event(self, tid, event):
         kind, data = event.get("type"), event.get("data", {})
+        self.state.thread(tid)['lastProviderEvent'] = time.time()
         iid = data.get("messageId") or data.get("toolCallId") or event.get("id")
         if kind == "assistant.message_delta":
             self.emit(tid, "item/agentMessage/delta", itemId=iid, delta=data.get("deltaContent", ""))
@@ -137,6 +151,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             if kind.endswith("start"):
                 args = data.get("arguments") or {}
                 self.tools[key] = {"name": data.get("toolName", "Copilot tool"),
+                    "startedAt": time.time(),
                     "path": args.get("path") if isinstance(args, dict) else None,
                     "command": args.get("command") if isinstance(args, dict) else None, "output": ""}
             tool = self.tools.get(key, {"name": "Copilot tool", "output": ""})
@@ -155,6 +170,9 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             else:
                 item = {"id": iid, "type": "dynamicToolCall", "tool": tool["name"], "output": tool["output"], "status": status}
             self.emit(tid, "item/completed", item=item)
+            if kind.endswith("partial_result"):
+                self.state.thread(tid)["activity"] = tool["name"] + " · streaming output"
+                self.state.thread(tid)["lastActivity"] = time.time()
             if kind.endswith("complete"):
                 self.tools.pop(key, None)
                 path = tool.get("path")
@@ -178,6 +196,8 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             self.finish(tid, "completed")
         elif kind == "session.error":
             self.finish(tid, "failed")
+            t = self.state.thread(tid)
+            t["activity"] = "Copilot provider error"
             self.emit(tid, "item/completed", item={"id": str(uuid.uuid4()), "type": "agentMessage",
                       "text": "Copilot could not complete this turn. Check its connection and model access before retrying."})
 
@@ -212,6 +232,50 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         t["reportedAccess"] = {"provider": "copilot", "copilotAccess": config.get("copilotAccess", "Ask"),
                                "approvalPolicy": "Autonomous" if autonomous else "Ask"}
         self.state.dirty = True
+
+    async def rebind(self, t, cwd, config):
+        await self.ensure()
+        tid = t['id']
+        if tid in self.sessions:
+            await self.call('session.detach', {'sessionId': tid[8:]})
+            self.sessions.pop(tid, None)
+        params = {'sessionId': tid[8:], 'workingDirectory': cwd, 'streaming': True,
+                  'requestPermission': True, 'requestUserInput': True}
+        if config['model']:
+            params['model'] = config['model']
+        result = await self.call('session.resume' if t.get('copilotCreated') else 'session.create', params)
+        if result.get('sessionId') != tid[8:]:
+            raise RpcError('Copilot returned a different session identifier')
+        self.sessions[tid] = (cwd, config['model'])
+        await self.configure_access({**t, 'cwd': cwd, 'setupCwd': cwd}, config)
+        t['copilotCreated'] = True
+
+    async def check_health(self):
+        now = time.time()
+        for tid, thread in list(self.state.data['threads'].items()):
+            if thread.get('provider') != 'copilot' and not tid.startswith('copilot-'):
+                continue
+            if thread.get('status', {}).get('type') != 'active':
+                continue
+            if tid not in self.sessions or not self.process or self.process.returncode is not None:
+                self.finish(tid, 'interrupted')
+                thread['activity'] = 'Orphaned Copilot turn recovered; send a new message to continue'
+                continue
+            if any(r.get('params', {}).get('threadId') == tid for r in self.state.requests.values()):
+                continue
+            tool_timeout = max(1, float(self.state.data['settings'].get('providerToolTimeout', 300)))
+            expired = any(key[0] == tid and now - tool.get('startedAt', now) > tool_timeout
+                          for key, tool in self.tools.items())
+            quiet = now - (thread.get('lastProviderEvent') or thread.get('startedAt') or now) > 600
+            if expired or quiet or (thread.get('deliveryUncertainAt') or now) < now - 30:
+                try:
+                    await self.call('session.abort', {'sessionId': tid[8:]}, timeout=5)
+                except Exception:
+                    # This is our own runtime only; all affected turns are interrupted.
+                    await self.close()
+                self.finish(tid, 'interrupted')
+                thread.pop('deliveryUncertainAt', None)
+                thread['activity'] = 'Provider/tool timeout; cancelled without replaying the prompt'
 
     async def message(self, t, text, config, context, client_id=None):
         await self.ensure()
@@ -250,12 +314,16 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             self.emit(tid, "turn/started", turn={"id": turn_id})
         prompt = "Application instructions:\n" + "\n\n".join(v["value"] for v in context.values()) + "\n\nUser message:\n" + text
         item_id = client_id or str(uuid.uuid4())
-        self.emit(tid, "item/completed", item={"id": item_id, "clientId": client_id, "type": "userMessage", "content": [{"text": text}]})
+        self.emit(tid, "item/completed", item={"id": item_id, "clientId": client_id, "type": "userMessage", "delivery": "sending", "content": [{"text": text}]})
         try:
             result = await self.call("session.send", {"sessionId": tid[8:], "prompt": prompt,
                                      "displayPrompt": text, "mode": "immediate"})
         except CopilotRequestUncertain:
             t["activity"] = "Delivery unconfirmed; inspect or interrupt before retrying"
+            t['deliveryUncertainAt'] = time.time()
+            for item in t["items"]:
+                if item.get("id") == item_id:
+                    item["delivery"] = "unconfirmed"
             raise
         except Exception:
             if not active:
@@ -264,10 +332,15 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         if not active:
             t["model"] = config["model"] or t.get("model")
         t["cwd"] = cwd
+        for item in t['items']:
+            if item.get('id') == item_id:
+                item['delivery'] = 'steered' if active else 'accepted'
         self.state.dirty = True
         return result
 
     async def close(self):
+        if self.owner and self.process:
+            await self.owner.refresh()
         if self.reader_task:
             self.reader_task.cancel()
             await asyncio.gather(self.reader_task, return_exceptions=True)

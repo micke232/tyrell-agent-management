@@ -11,6 +11,9 @@ import uuid
 from pathlib import Path
 
 from .rpc import Rpc, RpcError
+from .message_intent import quick_reply, CURRENT_MESSAGE
+from .owned_processes import OwnedProcesses
+from .workspace_move import WorkspaceMoves, intent as workspace_intent
 from .codex_storage import environment as codex_environment
 from . import __version__
 from .hub_settings import local_report
@@ -24,7 +27,7 @@ from .processes import inventory, choose_port
 from .handoff import prepare as prepare_handoff
 from .workspace_changes import git_bytes, changes as workspace_changes
 from .files_view import workspace_root
-from .checkout_delivery import deliver as deliver_checkout, is_delivery_instruction
+from .checkout_delivery import deliver as deliver_checkout, is_delivery_instruction, is_worktree_instruction
 from urllib.parse import urlparse
 from .copilot_runtime import CopilotRuntime
 from .opencode_runtime import OpenCodeRuntime
@@ -39,10 +42,11 @@ class MigrationBusy(RpcError):
     pass
 
 
-class Service:
+class Service(WorkspaceMoves):
     def __init__(self, directory, command):
         self.state = State(directory)
         self.directory = Path(directory)
+        self.owned_processes = OwnedProcesses(self.directory)
         self.command = command
         self.private_codex = command[1:] == ["app-server", "proxy"]
         self.codex_env = None
@@ -63,6 +67,7 @@ class Service:
         self.copilot = CopilotConnection()
         self.copilot_runtime = CopilotRuntime(self.state, self.directory,
             lambda: self.state.data["settings"].get("copilotHost"), self.on_request)
+        self.copilot_runtime.owner = self.owned_processes
         self.opencode = OpenCodeRuntime(self.state, self.directory, self.on_request)
         self.process_inventory = {}
         self.installation = {}
@@ -72,6 +77,7 @@ class Service:
         self.skills_requested = None
         self.skill_locks = {}
         self.background_errors = {}
+        self.tool_started = {}
         self.workspace_git = {}
         self.workspace_requested = None
         self.files_requested = None
@@ -104,6 +110,17 @@ class Service:
 
     def is_copilot(self, tid):
         return (self.state.data["threads"].get(tid) or self.state.data["archived"].get(tid) or {}).get("provider") == "copilot"
+
+    def checkout_users(self, destination, exclude=None):
+        destination = Path(destination).resolve()
+        users = [t.get("name") or tid for tid, t in self.state.data["threads"].items()
+                 if tid != exclude and not t.get("agentWorktree")
+                 and Path(workspace_root(t)).resolve() == destination]
+        users.extend(task.get('title') or task['id'] for task in self.state.data['tasks']
+                     if task.get('status') == 'starting' and task.get('threadId') != exclude
+                     and task.get('cwd') and Path(task['cwd']).resolve() == destination)
+        return users
+
 
     def is_external(self, tid):
         return (self.state.data["threads"].get(tid) or self.state.data["archived"].get(tid) or {}).get("provider") in ("copilot", "opencode")
@@ -164,7 +181,8 @@ class Service:
             if not self.owns_thread(info["id"]) and not self.adopt_child(info):
                 continue
             self.state.data["archived"].pop(info["id"], None)
-            self.state.merge_thread(info)
+            if not self.state.thread(info["id"]).get("workspaceMovePending"):
+                self.state.merge_thread(info)
         for tid, t in list(self.state.data["threads"].items()):
             if self.owns_thread(tid) and (t.get("managed") or tid in self.selected or t.get("status", {}).get("type") == "active") and tid not in self.subscribed:
                 try:
@@ -233,6 +251,14 @@ class Service:
         tid = params.get("threadId") or params.get("thread", {}).get("id")
         if tid and not self.owns_thread(tid) and not self.adopt_child(params.get("thread", {})):
             return
+        item = params.get('item', {})
+        key = (tid, item.get('id'))
+        if method == 'item/started' and item.get('type') in ('mcpToolCall', 'dynamicToolCall'):
+            self.tool_started[key] = time.monotonic()
+        elif method == 'item/completed':
+            self.tool_started.pop(key, None)
+        elif method == 'turn/completed':
+            self.tool_started = {k: v for k, v in self.tool_started.items() if k[0] != tid}
         self.state.event(method, params)
         if method == "turn/completed" and params.get("threadId"):
             self.copilot_runtime.request_changes(params["threadId"])
@@ -311,7 +337,7 @@ class Service:
         while not self.stop.is_set():
             if self.private_codex:
                 self.codex_env, self.codex_home = codex_environment(self.directory)
-            self.rpc = Rpc(self.command, self.codex_event, self.on_request, env=self.codex_env)
+            self.rpc = Rpc(self.command, self.codex_event, self.on_request, env=self.codex_env, owner=self.owned_processes)
             try:
                 await self.rpc.connect()
                 self.subscribed.clear()
@@ -334,6 +360,7 @@ class Service:
                 await self.refresh()
                 self.state.connected = True
                 self.state.error = None
+                await self.recover_workspaces()
                 while not self.rpc.reader_task.done() and not self.stop.is_set():
                     await asyncio.sleep(5)
                     await self.refresh()
@@ -447,6 +474,32 @@ class Service:
                     self.caffeine = None
             await asyncio.sleep(1)
 
+    async def watch_providers(self):
+        while not self.stop.is_set():
+            await self.owned_processes.refresh()
+            await self.copilot_runtime.check_health()
+            await self.check_codex_tools()
+            await asyncio.sleep(5)
+
+    async def check_codex_tools(self):
+        limit = max(1, float(self.state.data['settings'].get('providerToolTimeout', 300)))
+        expired = {tid for (tid, _), started in self.tool_started.items() if time.monotonic() - started > limit}
+        for tid in expired:
+            t = self.state.data['threads'].get(tid, {})
+            if any(r.get('params', {}).get('threadId') == tid for r in self.state.requests.values()):
+                continue
+            if t.get('turnId'):
+                try:
+                    await self.rpc.call('turn/interrupt', {'threadId': tid, 'turnId': t['turnId']}, timeout=5)
+                except Exception:
+                    await self.rpc.close()
+                    for other in self.state.data['threads'].values():
+                        if other.get('provider', 'codex') == 'codex' and other.get('turnId'):
+                            self.state.event('turn/completed', {'threadId': other['id'],
+                                'turn': {'id': other['turnId'], 'status': 'interrupted'}})
+                t['activity'] = 'Tool timeout; cancellation requested, prompt not replayed'
+            self.tool_started = {key: value for key, value in self.tool_started.items() if key[0] != tid}
+
     async def monitor_processes(self):
         while not self.stop.is_set():
             if time.monotonic() - self.process_requested_at < 10:
@@ -469,7 +522,7 @@ class Service:
 
     async def dispatch(self, req):
         action = req.get("action")
-        if action in ("select", "send", "rename", "archive", "read_archive", "restore", "interrupt", "remove", "prepare_review") and not self.owns_thread(req.get("threadId")):
+        if action in ("select", "send", "rename", "archive", "read_archive", "restore", "interrupt", "remove", "prepare_review", "workspace_move", "continue_checkout") and not self.owns_thread(req.get("threadId")):
             raise ValueError("This session belongs to another application")
         if action == "diagnostics":
             self.installation = await asyncio.to_thread(local_report, self.command[0])
@@ -578,8 +631,12 @@ class Service:
                 if isinstance(entity.get("status"), dict) and entity["status"].get("type") == "active":
                     raise ValueError("Wait until the agent is ready before changing its folder")
                 worktree = entity.get("agentWorktree")
-                if worktree and entity.get("projectRoot") != profile["path"]:
-                    raise ValueError("This agent already has a worktree. Create a new agent for a different project; its current work is preserved.")
+                if entity.get("projectRoot") and entity.get("projectRoot") != profile["path"]:
+                    await self.move_workspace({"threadId": entity["id"], "mode": "repo", "path": profile["path"]})
+                    worktree = None
+                users = self.checkout_users(profile['path'], entity['id'])
+                if not worktree and users:
+                    raise ValueError('The current checkout is already assigned to: ' + ', '.join(users))
                 entity["projectRoot"] = profile["path"]
                 entity["setupCwd"] = worktree["cwd"] if worktree else profile["path"]
             profiles[profile["path"]] = profile
@@ -717,16 +774,24 @@ class Service:
             if pending and pending.get("provider") == "copilot":
                 return await self.copilot_runtime.respond(pending, req["response"])
         if action == "continue_checkout":
-            t = self.state.data["threads"].get(tid)
-            if not t or not t.get("checkoutDelivery"):
-                raise ValueError("No delivered checkout is available for this agent")
-            if t.get("status", {}).get("type") == "active":
-                raise ValueError("Wait until the agent is ready before changing its working folder")
-            destination = t["checkoutDelivery"]["destination"]
-            t["deliveredFromWorktree"] = t.pop("agentWorktree", None)
-            t.update(setupCwd=destination, cwd=destination, filesSource="git")
-            self.state.save()
-            return {"threadId": tid, "cwd": destination, "branch": t["checkoutDelivery"]["branch"]}
+            return await self.move_workspace({**req, "mode": "local"})
+        if action == "workspace_move":
+            return await self.move_workspace(req)
+        if action == "send":
+            if req['threadId'] in self.state.data['archived']:
+                raise ValueError('This chat is archived; restore it before sending')
+            t = self.state.thread(req['threadId'])
+            reply = quick_reply(req['text'], t)
+            if reply is not None:
+                t.setdefault('items', []).extend([
+                    {'id': str(uuid.uuid4()), 'clientId': req.get('clientId'), 'type': 'userMessage',
+                     'text': req['text'], 'delivery': 'accepted', 'local': True},
+                    {'id': str(uuid.uuid4()), 'type': 'appNotice', 'text': reply, 'local': True}])
+                self.state.save()
+                return {'reply': reply, 'startedTurn': False}
+            move = workspace_intent(req["text"])
+            if move:
+                return await self.move_workspace({**req, **move})
         if external_action and action in ("rename", "archive", "restore", "read_archive", "interrupt"):
             async with self.locks.setdefault("catalog", asyncio.Lock()):
                 async with self.locks.setdefault(tid, asyncio.Lock()):
@@ -857,7 +922,16 @@ class Service:
                 self.state.save()
                 try:
                     if not task.get("cwd"):
-                        task.update(await create_worktree(task["repo"], self.directory / "worktrees", task["id"], task["title"]))
+                        settings = effective_config(self.state.data, "task:" + task["id"])
+                        use_worktree = req.get("workspace") == "worktree" or (req.get("workspace") is None and settings["useWorktree"])
+                        if use_worktree:
+                            task.update(await create_worktree(task["repo"], self.directory / "worktrees", task["id"], task["title"]))
+                        else:
+                            destination = Path(task["repo"]).expanduser().resolve()
+                            users = self.checkout_users(destination)
+                            if users:
+                                raise ValueError("The current checkout is already assigned to: " + ", ".join(users))
+                            task["cwd"] = str(destination)
                         self.state.save()
                     if not task.get("threadId"):
                         settings = effective_config(self.state.data, "task:" + task["id"])
@@ -871,7 +945,11 @@ class Service:
                         t["nextModel"], t["nextEffort"] = settings.get("model"), settings.get("effort")
                         t["projectRoot"] = task["repo"]
                         t["inheritsSetupEngine"] = True
-                        t["agentConfig"] = dict(task.get("agentConfig", {}))
+                        t["agentConfig"] = dict(task.get("agentConfig", {}), useWorktree=bool(task.get('baseCommit')))
+                        t['setupCwd'] = task['cwd']
+                        if task.get('baseCommit'):
+                            t['agentWorktree'] = {key: task[key] for key in ('repo', 'cwd', 'branch', 'baseCommit')}
+                            t['agentWorktree']['root'] = task['cwd']
                         task["threadId"] = t["id"]
                         self.subscribed.add(t["id"])
                         self.state.save()
@@ -913,26 +991,6 @@ class Service:
                 return result
         if action == "send":
             async with self.locks.setdefault(req["threadId"], asyncio.Lock()):
-                if is_delivery_instruction(req["text"]):
-                    t = self.state.thread(req["threadId"])
-                    if t.get("status", {}).get("type") == "active":
-                        raise ValueError("Wait until the agent is ready before delivering its changes")
-                    worktree = t.get("agentWorktree")
-                    if not worktree:
-                        raise ValueError("This agent has no isolated worktree to deliver")
-                    result = await asyncio.to_thread(deliver_checkout, worktree, self.directory / "delivery-backups")
-                    records = await workspace_changes(result["destination"], result["baseCommit"])
-                    t.update(checkoutDelivery=result, changedFiles=dict(records), filesSource="git",
-                             filesBase=result["baseCommit"], filesError="")
-                    t.setdefault("items", []).append({"id": "delivery-user-" + result["id"],
-                        "clientId": req.get("clientId"), "type": "userMessage", "text": req["text"]})
-                    t["items"].append({"id": "delivery-" + result["id"], "type": "appNotice",
-                        "text": "Delivered %d changed files to %s on branch %s. Backup: %s" % (
-                            len(result["paths"]), result["destination"], result["branch"], result["backup"])})
-                    t["items"] = t["items"][-250:]
-                    self.state.save()
-                    return {"delivery": result, "files": {"root": result["destination"],
-                        "records": dict(records), "base": result["baseCommit"], "error": ""}}
                 return await self.send_message(req["threadId"], req["text"], req.get("clientId"), req.get("intervention", False))
         if action == "interrupt":
             tid = req["threadId"]
@@ -952,6 +1010,8 @@ class Service:
         raise ValueError("Unknown action: " + str(action))
 
     async def send_message(self, tid, text, client_id=None, intervention=False):
+        if self.state.data["threads"].get(tid, {}).get("workspaceMovePending"):
+            raise ValueError("Workspace recovery is pending; reconnect before sending")
         if tid in self.state.data["archived"]:
             raise ValueError("This chat is archived. Use /restore before messaging the agent.")
         if not text.strip():
@@ -1004,6 +1064,7 @@ class Service:
             config = dict(config, testPort=str(t["agentTestPort"]),
                           baseUrl=("https" if config["baseUrl"].startswith("https:") else "http") + "://localhost:" + str(t["agentPort"]))
         params["additionalContext"] = {
+            "current-message": {"kind": "application", "value": CURRENT_MESSAGE},
             "dashboard-progress": {"kind": "application", "value": PROGRESS_CONTEXT},
             "dashboard-setup": {"kind": "application", "value": instruction_text(config)},
         }
@@ -1051,11 +1112,14 @@ class Service:
         else:
             if t.get("setupCwd"):
                 params["cwd"] = t["setupCwd"]
+                params["runtimeWorkspaceRoots"] = [t["setupCwd"]]
             access = config["fileAccess"]
             if access != "Keep current":
                 policy = {"type": {"Read only": "readOnly", "Workspace": "workspaceWrite", "Full access": "dangerFullAccess"}[access]}
                 if access != "Full access":
                     policy["networkAccess"] = config["networkAccess"]
+                if access == "Workspace":
+                    policy["writableRoots"] = [t.get("setupCwd") or t["cwd"]]
                 params["sandboxPolicy"] = policy
             if config["approvalMode"] != "Keep current":
                 params["approvalPolicy"] = {"On request": "on-request", "Untrusted": "untrusted", "Never": "never"}[config["approvalMode"]]
@@ -1137,6 +1201,7 @@ class Service:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
+        await self.owned_processes.recover()
         socket_path = self.directory / "service.sock"
         if socket_path.exists():
             socket_path.unlink()
@@ -1144,7 +1209,8 @@ class Service:
             if t.get("handoffPreparing"):
                 t.update(handoffPreparing=False, status={"type": "idle"}, activity="Handoff preparation was interrupted; inspect the workspace before continuing")
             if t.get("provider") in ("copilot", "opencode") and t.get("status", {}).get("type") == "active":
-                t.update(status={"type": "idle"}, turnId=None, lastTurnStatus="interrupted", activity="Service restarted; send a message to resume")
+                self.state.event("turn/completed", {"threadId": t["id"], "turn": {"id": t.get("turnId") or str(uuid.uuid4()), "status": "interrupted"}})
+                t["activity"] = "Service restarted; send a message to resume"
         for task in self.state.data["tasks"]:
             if task["status"] == "starting":
                 task["status"] = "needsReview"
@@ -1159,12 +1225,13 @@ class Service:
             "Skills discovery": self.monitor_skills,
             "Codex connection": self.connection_loop,
             "State maintenance": self.maintain,
+            "Provider watchdog": self.watch_providers,
             "Processes": self.monitor_processes,
             "Workspace": self.monitor_workspace,
             "Files": self.monitor_files,
             "OpenCode connection": lambda: self.opencode.run(self.stop),
             "Copilot connection": lambda: self.copilot.run(self.stop, self.directory,
-                lambda: self.state.data["settings"].get("copilotHost")),
+                lambda: self.state.data["settings"].get("copilotHost"), self.owned_processes),
         }
         jobs = [asyncio.create_task(self.supervise("CLI detection", self.check_installation, once=True))]
         jobs.extend(asyncio.create_task(self.supervise(name, factory)) for name, factory in loops.items())

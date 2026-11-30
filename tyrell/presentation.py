@@ -181,7 +181,8 @@ def timeline(items, width, view, wrap, crop):
         if not text.strip():
             continue
         tone = "user" if kind == "userMessage" else "agent" if kind == "agentMessage" else "tool"
-        delivery = {"sending": "Sending…", "unconfirmed": "Delivery unconfirmed"}.get(item.get("delivery"), "Delivered")
+        delivery = {"sending": "Sending…", "queued": "Queued", "steered": "Steering accepted",
+                    "read": "Read", "accepted": "Accepted", "unconfirmed": "Delivery unconfirmed"}.get(item.get("delivery"), "Delivered")
         title = "YOU · " + delivery if tone == "user" else "AGENT · Reply" if tone == "agent" else "TOOLS · " + tools.get(kind, kind)
         if kind == "appNotice":
             tone, title = "warning", "TYRELL · Turn ended after plan"

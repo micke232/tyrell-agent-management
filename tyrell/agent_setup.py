@@ -30,7 +30,7 @@ SECTIONS = [
         field("networkAccess", "Network access", "bool", False, "Used with Read only or Workspace. Full access includes network; Keep current preserves the existing policy."),
     ]),
     ("Git worktree", [
-        field("useWorktree", "Isolated worktree", "bool", True, "Default for Git folders. Created on the next message; the normal checkout stays unchanged."),
+        field("useWorktree", "Isolated worktree", "bool", False, "Optional for parallel branches and contexts. By default the agent uses the current checkout."),
         field("baseBranch", "Base branch", "text", "", "Blank uses the selected repository's committed HEAD. Applies when creating a new worktree."),
         field("reviewBranch", "Local review branch", "text", "", "Optional local branch name. Prepare local branch asks the agent to commit its work and create this branch without switching your checkout."),
     ]),

@@ -67,8 +67,12 @@ for line in sys.stdin:
     elif method in ("thread/resume", "thread/read"):
         t = threads[p["threadId"]]
         result = {"thread": t, "model": t["model"], "reasoningEffort": "medium"}
+    elif method == "thread/settings/update":
+        threads[p["threadId"]]["cwd"] = p.get("cwd", threads[p["threadId"]]["cwd"])
     elif method == "turn/start":
         t = threads[p["threadId"]]
+        t["cwd"] = p.get("cwd", t["cwd"])
+        t["runtimeWorkspaceRoots"] = p.get("runtimeWorkspaceRoots", [t["cwd"]])
         seq += 1
         turn = {"id": "turn-" + str(seq), "status": "inProgress", "startedAt": time.time(), "items": []}
         t["turns"].append(turn)
