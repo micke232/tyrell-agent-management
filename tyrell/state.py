@@ -41,8 +41,75 @@ def status_label(thread, connected=True, now=None):
             return "quiet (active)"
         return "working"
     if kind == "idle" and (thread.get("waitingAfterPlan") or plan_only_stop(thread, thread.get("items", []))):
-        return "waiting"
+        return "paused"
     return {"notLoaded": "saved", "idle": "idle", "systemError": "error"}.get(kind, kind)
+
+
+def plan_progress(thread):
+    steps = thread.get("plan", [])
+    return sum(step.get("status") == "completed" for step in steps), len(steps)
+
+
+def status_explanation(thread, background_jobs=()):
+    """Keep transport turns, durable task progress and background jobs distinct."""
+    jobs = [job for job in background_jobs if job.get("status") in ("waiting", "running", "failed", "rolledBack")]
+    if jobs:
+        job = max(jobs, key=lambda value: value.get("updatedAt", 0))
+        label = {"waiting": "Background update waiting", "running": "Background update running",
+                 "failed": "Background update failed", "rolledBack": "Background update rollback verified"}[job["status"]]
+        detail = job.get("phase") or job.get("detail")
+        return label + (" · " + detail if detail else "")
+    done, total = plan_progress(thread)
+    task = ("Task complete" if total and done == total else "Task incomplete") + (" · Plan %d/%d" % (done, total) if total else "")
+    turn = thread.get("lastTurnStatus")
+    return task + ((" · Last turn " + turn) if turn else "")
+
+
+def background_jobs(directory):
+    path = Path(directory) / "background-jobs.json"
+    try:
+        if path.stat().st_size > 256 * 1024:
+            return []
+        values = json.loads(path.read_text())
+    except (OSError, ValueError, TypeError):
+        return []
+    result = []
+    for value in values if isinstance(values, list) else []:
+        if isinstance(value, dict) and value.get("status") in ("waiting", "running", "failed", "rolledBack", "verified"):
+            result.append({key: value.get(key) for key in ("id", "type", "status", "phase", "detail", "updatedAt", "threadId") if value.get(key) is not None})
+    return result
+
+
+def trim_items(items):
+    protected = ("waitingCatalog", "received", "steeringReceived", "retryable")
+    return [item for index, item in enumerate(items)
+            if index >= len(items) - 250 or item.get("delivery") in protected]
+
+
+def retain_latest_message(thread, reason, key, client_id=None):
+    message = next((item for item in reversed(thread.get("items", []))
+                    if item.get("type") == "userMessage" and item.get("delivery") != "answered"
+                    and (client_id is None or item.get("clientId") == client_id)), None)
+    if message:
+        message["delivery"] = "retryable"
+        if message.get("clientId"):
+            thread.setdefault("receivedMessageIds", {})[message["clientId"]] = "retryable"
+    notice_id = "message-status-" + str(key)
+    if not any(item.get("id") == notice_id for item in thread.get("items", [])):
+        message_id = str((message or {}).get("clientId") or (message or {}).get("id") or "unknown")
+        thread.setdefault("items", []).append({"id": notice_id, "type": "appNotice", "local": True,
+            "text": "Message " + message_id + " was retained for retry or manual handling. " + reason})
+    return message
+
+
+def recover_messages_after_restart(thread):
+    uncertain = [item for item in thread.get("items", []) if item.get("delivery") in
+                 ("received", "steeringReceived", "sending")]
+    for item in uncertain:
+        client_id = item.get("clientId")
+        retain_latest_message(thread, "The service restarted before delivery was confirmed; inspect before retrying.",
+                              "restart-" + str(client_id or item.get("id")), client_id)
+    return len(uncertain)
 
 
 class State:
@@ -104,8 +171,14 @@ class State:
                     t["lastTurnStatus"] = turn.get("status")
                     t["lastCompletedTurnId"] = turn.get("id")
                     t["durationMs"] = turn.get("durationMs")
-            ids = {i['id'] for i in t['items']}
-            t['items'].extend(i for i in local_items if i['id'] not in ids)
+            ids = {item["id"]: item for item in t["items"]}
+            clients = {item["clientId"]: item for item in t["items"] if item.get("clientId")}
+            for item in local_items:
+                echo = clients.get(item.get("clientId")) or ids.get(item["id"])
+                if echo is None:
+                    t["items"].append(item)
+                elif item.get("clientId"):
+                    echo.update({key: item[key] for key in ("delivery", "local", "receivedAt") if key in item})
         if t.get("status", {}).get("type") != "active":
             t["turnId"] = None
             if old_status == "active":
@@ -132,12 +205,16 @@ class State:
             value["clientId"] = item["clientId"]
         items = thread.setdefault("items", [])
         for i, old in enumerate(items):
-            if old["id"] == value["id"]:
+            same_client = value.get("clientId") and old.get("clientId") == value["clientId"]
+            if old["id"] == value["id"] or same_client:
+                for field in ("delivery", "local", "receivedAt"):
+                    if field in old and field not in value:
+                        value[field] = old[field]
                 items[i] = value
                 break
         else:
             items.append(value)
-        thread["items"] = items[-250:]
+        thread["items"] = trim_items(items)
 
     def event(self, method, p):
         if method == "thread/started":

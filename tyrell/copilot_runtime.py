@@ -11,6 +11,7 @@ import uuid
 from .connections import CopilotProbe, copilot_executable, normalize_host
 from .rpc import RpcError
 from .provider_runtime import ProviderRuntime
+from .state import retain_latest_message
 
 
 class CopilotRequestUncertain(RpcError):
@@ -108,6 +109,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 t = self.state.data["threads"].get(tid)
                 if t and t.get("status", {}).get("type") == "active":
                     self.finish(tid, "interrupted")
+                    retain_latest_message(t, "Copilot disconnected before completing the turn.", "disconnect-" + tid)
             self.sessions.clear()
 
     async def incoming(self, message):
@@ -118,6 +120,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             if orphan and orphan.get("status", {}).get("type") == "active":
                 self.finish(tid, "interrupted")
                 orphan["activity"] = "Orphaned Copilot turn detected and stopped"
+                retain_latest_message(orphan, "An orphaned Copilot turn was stopped.", "orphan-" + tid)
                 self.state.dirty = True
             if "id" in message:
                 await self.send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Unknown session"}})
@@ -260,6 +263,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             if tid not in self.sessions or not self.process or self.process.returncode is not None:
                 self.finish(tid, 'interrupted')
                 thread['activity'] = 'Orphaned Copilot turn recovered; send a new message to continue'
+                retain_latest_message(thread, 'An orphaned Copilot turn was recovered.', 'health-orphan-' + tid)
                 continue
             if any(r.get('params', {}).get('threadId') == tid for r in self.state.requests.values()):
                 continue
@@ -276,6 +280,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 self.finish(tid, 'interrupted')
                 thread.pop('deliveryUncertainAt', None)
                 thread['activity'] = 'Provider/tool timeout; cancelled without replaying the prompt'
+                retain_latest_message(thread, 'The provider or tool timed out; the prompt was not replayed.', 'timeout-' + tid)
 
     async def message(self, t, text, config, context, client_id=None):
         await self.ensure()

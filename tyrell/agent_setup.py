@@ -202,6 +202,24 @@ def choices_for(key, config, models, entity=None):
     return [(v, v) for v in FIELDS[key]["choices"]]
 
 
+MODEL_REPLACEMENTS = {
+    "codex": {"gpt-5.6-sol": "gpt-6.2-sol", "gpt-5.6-terra": "gpt-6.1-terra"},
+    "copilot": {"claude-opus-5": "claude-opus-5.5", "claude-sonnet-5": "claude-sonnet-5.1"},
+}
+
+
+def reconcile_engine(config, models, provider, reported=None):
+    available = {model["model"]: model for model in models}
+    old = config["model"] or reported
+    if not available or not old or old in available:
+        return config, None
+    replacement = MODEL_REPLACEMENTS.get(provider, {}).get(old)
+    if replacement not in available:
+        replacement = ("auto" if provider == "copilot" and "auto" in available else
+                       next((model["model"] for model in models if model.get("isDefault")), ""))
+    return dict(config, model=replacement, effort="", tier=""), old
+
+
 def validate_engine(config, models, entity=None):
     model = model_info(config, models, entity)
     if config["model"] and not any(m["model"] == config["model"] for m in models):

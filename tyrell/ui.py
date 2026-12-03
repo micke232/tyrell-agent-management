@@ -23,7 +23,7 @@ from .links import web_url
 from .commands import choices as command_choices
 from .progress import conversation_text, estimate_label, plan_only_stop
 from .terminal_input import key_sequences, enhanced_key
-from .state import status_label
+from .state import status_explanation, status_label
 from .presentation import PALETTE, STATUS, activity_indicator, plan_rows, scrollbar_geometry, status_tone, theme, timeline, viewport, markdown_rows, TimelineCache
 from .setup_view import SetupForm, preview_rows
 from .files_view import FilesView, workspace_root
@@ -325,7 +325,8 @@ class Dashboard:
             items = self.display_items(thread)
             self.pending_messages[client_id] = {"id": client_id, "clientId": client_id,
                 "threadId": params["threadId"], "type": "userMessage", "text": params["text"],
-                "delivery": "sending", "afterId": items[-1].get("id") if items else None}
+                "delivery": "steeringReceived" if params["wasActive"] else "received",
+                "afterId": items[-1].get("id") if items else None}
         self.commands.put((action, params))
         self.refresh_requested.set()
         self.notice = "" if action == "send" else "Connecting to chat…" if action == "select" else "Working…"
@@ -393,7 +394,7 @@ class Dashboard:
                 if action == "send":
                     pending = self.pending_messages.get(params.get("clientId"))
                     if pending:
-                        pending["delivery"] = "unconfirmed"
+                        pending["delivery"] = "retryable"
                     key = "thread:" + params["threadId"]
                     self.drafts[key] = params["text"]
                     if self.selected == key and not self.buffer:
@@ -425,7 +426,7 @@ class Dashboard:
                 if action == "send":
                     pending = self.pending_messages.get(params.get("clientId"))
                     if pending:
-                        pending["delivery"] = "steered" if params.get("wasActive") else "queued"
+                        pending["delivery"] = result.get("deliveryState") or ("steered" if params.get("wasActive") else "queued")
                     key = "thread:" + params["threadId"]
                     if self.drafts.get(key) == params["text"]:
                         self.drafts.pop(key, None)
@@ -784,7 +785,7 @@ class Dashboard:
         connected = self.data.get("connected", False)
         labels = [status_label(t, self.provider_connected(t)) for t in self.data.get("threads", {}).values()]
         work = sum(v in ("working", "quiet (active)") for v in labels)
-        wait = sum(v in ("approval", "question", "waiting") for v in labels)
+        wait = sum(v in ("approval", "question", "waiting", "paused") for v in labels)
         badges = connection_badges(self.data, w - (64 if w >= 120 else 28), self.demo)
         connection_x = w - sum(cells(text) + 2 for text, _ in badges) - 1
         self.band(screen, 0, 0, w - 1, "", "surface", True)
@@ -798,7 +799,7 @@ class Dashboard:
         self.put(screen, 1, 0, metrics, style=s["muted"])
         self.put(screen, 1, cells(metrics), "● %d working" % work, style=s["working"])
         self.put(screen, 1, cells(metrics) + 16, "● %d waiting" % wait, style=s["warning"])
-        self.put(screen, 1, cells(metrics) + 32, "● %d Ready" % sum(v in ("idle", "saved") for v in labels), style=s["success"])
+        self.put(screen, 1, cells(metrics) + 32, "● %d Ready" % sum(v in ("idle", "saved", "paused") for v in labels), style=s["success"])
         if w >= 110 and self.data.get("preventingSleep"):
             self.put(screen, 1, w - 24, "Keeping Mac awake", style=s["muted"])
         self.band(screen, 2, 1, w - 3, "", "divider")
@@ -918,6 +919,9 @@ class Dashboard:
         elapsed = time.time() - t["startedAt"] if active and t.get("startedAt") else (t.get("durationMs") or 0) / 1000
         thinking = bool(items and items[-1].get("type") == "reasoning")
         activity = activity_indicator(label, time.monotonic(), thinking)
+        explanation = status_explanation(t, self.data.get("backgroundJobs", [])) if t else ""
+        if explanation and not active:
+            activity += " · " + explanation
         if elapsed:
             activity += " · " + duration(elapsed)
         if self.view == "setup":

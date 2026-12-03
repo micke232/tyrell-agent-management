@@ -24,10 +24,13 @@ class ProviderStabilityTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.call("session.send", {}, timeout=.01)
             self.assertEqual(runtime.send.await_args_list[-1].args[0]["method"], "$/cancelRequest")
             thread = state.thread("copilot-orphan")
-            thread.update(status={"type": "active", "activeFlags": []}, turnId="turn", name="Orphan")
+            thread.update(status={"type": "active", "activeFlags": []}, turnId="turn", name="Orphan",
+                          items=[{"id":"message","clientId":"orphan-message","type":"userMessage","text":"work","delivery":"queued"}])
             await runtime.incoming({"method": "session.event", "params": {"sessionId": "orphan", "event": {"type": "session.idle"}}})
             self.assertEqual(thread["lastTurnStatus"], "interrupted")
             self.assertIn("Orphaned", thread["activity"])
+            self.assertEqual(thread["items"][0]["delivery"], "retryable")
+            self.assertIn("orphan-message", thread["items"][1]["text"])
 
     async def test_partial_tool_output_updates_activity(self):
         with tempfile.TemporaryDirectory() as directory:

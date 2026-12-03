@@ -12,6 +12,7 @@ import uuid
 
 from .local_http import LocalHTTP, HTTPError
 from .provider_runtime import ProviderRuntime
+from .state import retain_latest_message
 from .rpc import RpcError
 from .paths import reuse_credentials
 
@@ -144,6 +145,7 @@ class OpenCodeRuntime(ProviderRuntime):
                 if t.get('status',{}).get('type')=='active':
                     t['activity'] = 'OpenCode connection lost; the prompt will not be resent'
                     self.finish(tid,'interrupted')
+                    retain_latest_message(t, 'OpenCode disconnected before completing the turn.', 'disconnect-'+tid)
 
     def event(self, event):
         kind, p = event.get('type'), event.get('properties',event.get('data',{}))

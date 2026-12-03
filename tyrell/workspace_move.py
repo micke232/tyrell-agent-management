@@ -151,9 +151,11 @@ class WorkspaceMoves:
                         t['checkoutDelivery'] = result
                     t.setdefault('projectWorkspaces', {})[repo] = {'cwd': source, 'worktree': worktree}
                     text = req.get('text') or 'Change workspace to ' + destination
-                    t.setdefault('items', []).extend([
-                        {'id': str(uuid.uuid4()), 'type': 'userMessage', 'text': text,
-                         'clientId': req.get('clientId'), 'delivery': 'accepted', 'local': True},
+                    items = t.setdefault('items', [])
+                    if not req.get('clientId') or not any(item.get('clientId') == req['clientId'] for item in items):
+                        items.append({'id': str(uuid.uuid4()), 'type': 'userMessage', 'text': text,
+                                      'clientId': req.get('clientId'), 'delivery': 'accepted', 'local': True})
+                    items.extend([
                         {'id': str(uuid.uuid4()), 'type': 'appNotice', 'local': True,
                          'text': 'Workspace ready: ' + destination + '. History and plan preserved.'}])
                     t.pop('workspaceMovePending', None)

@@ -140,14 +140,14 @@ def theme(overrides=None):
 
 STATUS = {
     "working": "Working", "quiet (active)": "Working", "approval": "Waiting",
-    "question": "Waiting", "waiting": "Waiting", "idle": "Ready", "saved": "Ready", "error": "Error",
+    "question": "Waiting", "waiting": "Waiting", "paused": "Paused", "idle": "Ready", "saved": "Ready", "error": "Error",
     "offline": "Disconnected", "planned": "Planned", "starting": "Starting",
     "setupFailed": "Start failed", "needsReview": "Needs review", "completed": "Complete",
 }
 
 
 def status_tone(label):
-    if label in ("approval", "question", "waiting", "needsReview"):
+    if label in ("approval", "question", "waiting", "paused", "needsReview"):
         return "warning"
     if label in ("working", "quiet (active)", "starting"):
         return "working"
@@ -181,11 +181,20 @@ def timeline(items, width, view, wrap, crop):
         if not text.strip():
             continue
         tone = "user" if kind == "userMessage" else "agent" if kind == "agentMessage" else "tool"
-        delivery = {"sending": "Sending…", "queued": "Queued", "steered": "Steering accepted",
+        delivery = {"sending": "Sending…", "received": "Received · processing next",
+                    "waitingCatalog": "Queued · waiting for model catalog",
+                    "steeringReceived": "Steering received · processing now", "queued": "Queued · provider processing",
+                    "steered": "Steering accepted", "answered": "Answered", "retryable": "Needs retry/review",
                     "read": "Read", "accepted": "Accepted", "unconfirmed": "Delivery unconfirmed"}.get(item.get("delivery"), "Delivered")
-        title = "YOU · " + delivery if tone == "user" else "AGENT · Reply" if tone == "agent" else "TOOLS · " + tools.get(kind, kind)
+        message_id = str(item.get("clientId") or item.get("id") or "")[:8]
+        title = "YOU · " + delivery + (" · " + message_id if message_id else "") if tone == "user" else "AGENT · Reply" if tone == "agent" else "TOOLS · " + tools.get(kind, kind)
         if kind == "appNotice":
-            tone, title = "warning", "TYRELL · Turn ended after plan"
+            tone = "warning"
+            title = ("TYRELL · Message status" if str(item.get("id", "")).startswith("message-status-")
+                     else "TYRELL · Model updated" if str(item.get("id", "")).startswith("model-change-")
+                     else "TYRELL · Update" if str(item.get("id", "")).startswith("update-result-")
+                     else "TYRELL · Reply" if str(item.get("id", "")).startswith("local-reply-")
+                     else "TYRELL · Turn ended after plan")
         inset = 3 if tone == "user" and width >= 40 else 0
         def row(text, header=False, syntax=False, copy_text=None):
             return {"text": text, "tone": tone, "title": title, "inset": inset, "header": header,

@@ -17,7 +17,8 @@ from .workspace_move import WorkspaceMoves, intent as workspace_intent
 from .codex_storage import environment as codex_environment
 from . import __version__
 from .hub_settings import local_report
-from .state import State
+from .state import State, background_jobs, recover_messages_after_restart, retain_latest_message, trim_items
+from .agent_setup import reconcile_engine
 from .quotas import codex_quota
 from .skills import provider_catalogue, instructions as skill_instructions
 from .progress import PROGRESS_CONTEXT, INTERVENTION_CONTEXT, plan_only_stop
@@ -100,6 +101,34 @@ class Service(WorkspaceMoves):
             tid = entity.get("parentThreadId")
         return False
 
+    def receive_message(self, thread, text, client_id, steering=False):
+        client_id = client_id or str(uuid.uuid4())
+        seen = thread.setdefault("receivedMessageIds", {})
+        existing = next((item for item in thread.get("items", []) if item.get("clientId") == client_id), None)
+        if existing:
+            return existing, True
+        if client_id in seen:
+            return {"delivery": seen[client_id]}, True
+        item = {"id": client_id, "clientId": client_id, "type": "userMessage", "text": text,
+                "delivery": "steeringReceived" if steering else "received", "local": True,
+                "receivedAt": time.time()}
+        thread.setdefault("items", []).append(item)
+        seen[client_id] = item["delivery"]
+        thread["items"] = trim_items(thread["items"])
+        self.state.save()
+        return item, False
+
+    def message_delivery(self, thread, client_id, delivery):
+        item = next((item for item in thread.get("items", []) if item.get("clientId") == client_id), None)
+        if item and (item.get("delivery") != "retryable" or delivery == "answered"):
+            item["delivery"] = delivery
+            thread.setdefault("receivedMessageIds", {})[client_id] = delivery
+        self.state.save()
+
+    def message_failure(self, thread, client_id, reason):
+        retain_latest_message(thread, reason, client_id, client_id)
+        self.state.save()
+
     def adopt_child(self, info):
         parent = info.get("parentThreadId")
         if parent and self.owns_thread(parent):
@@ -133,6 +162,59 @@ class Service(WorkspaceMoves):
                     for m in self.copilot.status.get("models", [])]
         return self.state.models
 
+    def reconcile_model(self, thread, config=None):
+        target = ("archive:" if thread["id"] in self.state.data["archived"] else "thread:") + thread["id"]
+        if config is None:
+            config = effective_config(self.state.data, target)
+        provider = thread.get("provider", "codex")
+        # An empty saved override means the user or a previous migration chose the default.
+        reported = None if "model" in thread.get("agentConfig", {}) else thread.get("model")
+        resolved, old = reconcile_engine(config, self.models_for(thread), provider, reported)
+        if old is not None:
+            thread.setdefault("agentConfig", {}).update({key: resolved[key] for key in ("model", "effort", "tier")})
+            new = resolved["model"] or "provider default"
+            thread.update(nextModel=resolved["model"], nextEffort="")
+            thread.setdefault("modelHistory", []).append({"oldModel": old, "newModel": new,
+                "provider": provider, "reason": "catalogRemoval", "timestamp": time.time()})
+            thread.setdefault("items", []).append({"id": "model-change-" + str(uuid.uuid4()),
+                "type": "appNotice", "local": True,
+                "text": f"Saved model {old} is no longer available. Next turn uses {new}."})
+            self.state.save()
+        return resolved
+
+    def reconcile_catalogs(self, provider=None):
+        for collection in ("threads", "archived"):
+            for thread in self.state.data[collection].values():
+                if (self.owns_thread(thread["id"]) and not thread.get("externalWriter")
+                        and (provider is None or thread.get("provider", "codex") == provider)):
+                    self.reconcile_model(thread)
+
+    def catalog_ready(self, thread):
+        provider = thread.get("provider", "codex")
+        if provider == "codex":
+            return self.state.connected and bool(self.state.models)
+        return bool(self.models_for(thread))
+
+    async def drain_catalog_queue(self):
+        for tid, thread in list(self.state.data["threads"].items()):
+            if not self.owns_thread(tid) or not self.catalog_ready(thread):
+                continue
+            item = next((item for item in thread.get("items", [])
+                         if item.get("delivery") == "waitingCatalog"), None)
+            if item is None:
+                continue
+            try:
+                await self.dispatch({"action": "send", "threadId": tid, "text": item["text"],
+                    "clientId": item["clientId"], "intervention": item.get("intervention", False)},
+                    resume_catalog=True)
+            except Exception:
+                self.message_failure(thread, item["clientId"], "Queued message could not be processed. Review before retrying.")
+
+    async def monitor_catalog_queue(self):
+        while not self.stop.is_set():
+            await self.drain_catalog_queue()
+            await asyncio.sleep(2)
+
     def clear_codex_requests(self):
         for key, request in list(self.state.requests.items()):
             if request.get("provider") not in ("copilot", "opencode"):
@@ -155,6 +237,8 @@ class Service(WorkspaceMoves):
         tid = request.get("params", {}).get("threadId")
         if tid and not self.owns_thread(tid):
             return
+        if tid:
+            self.state.thread(tid)["providerActivityAt"] = time.time()
         self.state.requests[str(request["id"])] = request
         if tid:
             t = self.state.thread(tid)
@@ -252,6 +336,11 @@ class Service(WorkspaceMoves):
         if tid and not self.owns_thread(tid) and not self.adopt_child(params.get("thread", {})):
             return
         item = params.get('item', {})
+        if tid and (method == "turn/plan/updated" or method.startswith("item/") and
+                    (method not in ("item/started", "item/completed") or item.get("type") != "userMessage")):
+            thread = self.state.thread(tid)
+            if not params.get("turnId") or params["turnId"] == thread.get("turnId"):
+                thread["providerActivityAt"] = time.time()
         key = (tid, item.get('id'))
         if method == 'item/started' and item.get('type') in ('mcpToolCall', 'dynamicToolCall'):
             self.tool_started[key] = time.monotonic()
@@ -259,6 +348,21 @@ class Service(WorkspaceMoves):
             self.tool_started.pop(key, None)
         elif method == 'turn/completed':
             self.tool_started = {k: v for k, v in self.tool_started.items() if k[0] != tid}
+            if tid in self.state.data["threads"]:
+                thread = self.state.thread(tid)
+                turn = params["turn"]
+                watch = thread.get("firstProviderWatch")
+                if watch and watch["turnId"] == turn["id"]:
+                    thread.pop("firstProviderWatch")
+                    if turn["status"] != "completed" or not watch.get("answered"):
+                        for client_id in watch["clientIds"]:
+                            self.message_failure(thread, client_id, "Codex ended the turn without a confirmed reply. Review before retrying.")
+        if tid and method == "item/completed" and item.get("type") == "agentMessage":
+            thread = self.state.thread(tid)
+            thread["lastProviderReplyAt"] = time.time()
+            watch = thread.get("firstProviderWatch")
+            if watch and params.get("turnId", watch["turnId"]) == watch["turnId"]:
+                watch["answered"] = True
         self.state.event(method, params)
         if method == "turn/completed" and params.get("threadId"):
             self.copilot_runtime.request_changes(params["threadId"])
@@ -358,12 +462,18 @@ class Service(WorkspaceMoves):
                     migration_retry_at = time.monotonic() + 60
                 self.state.models = await self.pages("model/list", {})
                 await self.refresh()
+                self.reconcile_catalogs("codex")
+                catalog_due = time.monotonic() + 60
                 self.state.connected = True
                 self.state.error = None
                 await self.recover_workspaces()
                 while not self.rpc.reader_task.done() and not self.stop.is_set():
                     await asyncio.sleep(5)
                     await self.refresh()
+                    if time.monotonic() >= catalog_due:
+                        self.state.models = await self.pages("model/list", {})
+                        self.reconcile_catalogs("codex")
+                        catalog_due = time.monotonic() + 60
                     if self.private_codex and not self.using_private and time.monotonic() >= migration_retry_at and not any(
                             self.owns_thread(t["id"]) and t.get("provider", "codex") == "codex"
                             and t.get("status", {}).get("type") == "active"
@@ -478,6 +588,8 @@ class Service(WorkspaceMoves):
         while not self.stop.is_set():
             await self.owned_processes.refresh()
             await self.copilot_runtime.check_health()
+            self.reconcile_catalogs()
+            await self.check_first_provider_event()
             await self.check_codex_tools()
             await asyncio.sleep(5)
 
@@ -498,7 +610,44 @@ class Service(WorkspaceMoves):
                             self.state.event('turn/completed', {'threadId': other['id'],
                                 'turn': {'id': other['turnId'], 'status': 'interrupted'}})
                 t['activity'] = 'Tool timeout; cancellation requested, prompt not replayed'
+                retain_latest_message(t, 'A tool timed out and the turn was interrupted.',
+                                      'codex-timeout-' + str(t.get('turnId') or tid))
+                self.state.dirty = True
             self.tool_started = {key: value for key, value in self.tool_started.items() if key[0] != tid}
+
+    async def check_first_provider_event(self):
+        now = time.time()
+        for tid, thread in list(self.state.data["threads"].items()):
+            watch = thread.get("firstProviderWatch")
+            if not watch or not self.owns_thread(tid):
+                continue
+            turn_id = watch["turnId"]
+            if thread.get("lastCompletedTurnId") == turn_id:
+                thread.pop("firstProviderWatch", None)
+                self.state.dirty = True
+                continue
+            if (thread.get("providerActivityAt") or 0) >= watch["startedAt"]:
+                continue
+            if now < watch["deadline"]:
+                continue
+            if not watch.get("reported"):
+                watch["reported"] = True
+                reason = "Codex sent no activity after accepting this turn. Check the thread before retrying."
+                for client_id in watch["clientIds"]:
+                    self.message_failure(thread, client_id, reason)
+                thread["activity"] = "No provider activity; checking whether the turn can be stopped"
+                self.state.save()
+            if not self.state.connected or thread.get("turnId") != turn_id or watch.get("cancelRequested"):
+                continue
+            watch["cancelRequested"] = True
+            self.state.save()
+            try:
+                await self.rpc.call("turn/interrupt", {"threadId": tid, "turnId": turn_id}, timeout=5)
+            except (RpcError, OSError, asyncio.TimeoutError):
+                thread["activity"] = "Turn cancellation unconfirmed; inspect or interrupt before retrying"
+            else:
+                thread["activity"] = "Turn cancellation requested; review the retained message"
+            self.state.save()
 
     async def monitor_processes(self):
         while not self.stop.is_set():
@@ -520,7 +669,7 @@ class Service(WorkspaceMoves):
         if effort and effort not in [e["reasoningEffort"] for e in found["supportedReasoningEfforts"]]:
             raise ValueError("This model does not advertise that reasoning effort")
 
-    async def dispatch(self, req):
+    async def dispatch(self, req, *, resume_catalog=False):
         action = req.get("action")
         if action in ("select", "send", "rename", "archive", "read_archive", "restore", "interrupt", "remove", "prepare_review", "workspace_move", "continue_checkout") and not self.owns_thread(req.get("threadId")):
             raise ValueError("This session belongs to another application")
@@ -594,7 +743,16 @@ class Service(WorkspaceMoves):
                     snapshot[collection] = {tid: {**t, "items": t.get("items", []) if tid == req.get("threadId") else [],
                                                  "changedFiles": t.get("changedFiles", {}) if tid == req.get("threadId") else {}}
                                             for tid, t in snapshot[collection].items()}
-            return {**snapshot, "skills": skill_info.get("items", []), "skillsStatus": skill_info.get("error") or ("Ready" if "checkedAt" in skill_info else "Loading skills from provider…"), "skillsProvider": skill_key[0] if skill_key else None, "skillsCwd": skill_key[1] if skill_key else None, "apiVersion": 9, "appVersion": __version__, "installation": self.installation, "workspaceGit": self.workspace_git, "filesBrowser": self.files_browser if req.get("view") == "files" else None, "pid": os.getpid(), "providers": self.providers(), "processInventory": self.process_inventory,
+            jobs = background_jobs(self.directory)
+            for job in jobs:
+                if job.get("threadId") == req.get("threadId") and job.get("status") in ("verified", "rolledBack", "failed"):
+                    for collection in ("threads", "archived", "hiddenThreads"):
+                        thread = snapshot[collection].get(job.get("threadId"))
+                        if thread:
+                            thread["items"] = [*thread.get("items", []), {
+                                "id": "update-result-" + job["id"], "type": "appNotice",
+                                "text": "Tyrell-uppdatering · " + job["phase"]}]
+            return {**snapshot, "skills": skill_info.get("items", []), "skillsStatus": skill_info.get("error") or ("Ready" if "checkedAt" in skill_info else "Loading skills from provider…"), "skillsProvider": skill_key[0] if skill_key else None, "skillsCwd": skill_key[1] if skill_key else None, "apiVersion": 9, "appVersion": __version__, "installation": self.installation, "workspaceGit": self.workspace_git, "filesBrowser": self.files_browser if req.get("view") == "files" else None, "pid": os.getpid(), "providers": self.providers(), "processInventory": self.process_inventory, "backgroundJobs": jobs,
                     "preventingSleep": bool(self.caffeine and self.caffeine.returncode is None), "sleepError": self.sleep_error, "backgroundErrors": dict(self.background_errors)}
         if action == "files_open":
             root = Path(req["path"]).expanduser().resolve(strict=True)
@@ -781,17 +939,35 @@ class Service(WorkspaceMoves):
             if req['threadId'] in self.state.data['archived']:
                 raise ValueError('This chat is archived; restore it before sending')
             t = self.state.thread(req['threadId'])
-            reply = quick_reply(req['text'], t)
+            client_id = req.setdefault('clientId', str(uuid.uuid4()))
+            receipt, duplicate = self.receive_message(t, req['text'], client_id,
+                t.get('status', {}).get('type') == 'active')
+            if duplicate and not (resume_catalog and receipt.get("delivery") == "waitingCatalog"):
+                return {'clientId': client_id, 'delivery': receipt.get('delivery'),
+                        'duplicate': True, 'startedTurn': False}
+            reply = quick_reply(req['text'], {**t, 'backgroundJobs': background_jobs(self.directory)})
             if reply is not None:
-                t.setdefault('items', []).extend([
-                    {'id': str(uuid.uuid4()), 'clientId': req.get('clientId'), 'type': 'userMessage',
-                     'text': req['text'], 'delivery': 'accepted', 'local': True},
-                    {'id': str(uuid.uuid4()), 'type': 'appNotice', 'text': reply, 'local': True}])
+                receipt['delivery'] = 'answered'
+                t["receivedMessageIds"][client_id] = "answered"
+                t.setdefault('items', []).append(
+                    {'id': 'local-reply-' + client_id, 'type': 'appNotice', 'text': reply, 'local': True})
                 self.state.save()
-                return {'reply': reply, 'startedTurn': False}
+                return {'reply': reply, 'clientId': client_id, 'delivery': 'answered', 'startedTurn': False}
             move = workspace_intent(req["text"])
             if move:
-                return await self.move_workspace({**req, **move})
+                try:
+                    result = await self.move_workspace({**req, **move})
+                except Exception:
+                    self.message_failure(t, client_id, "Workspace change failed. Review the error before retrying.")
+                    raise
+                self.message_delivery(t, client_id, "answered")
+                return {**result, "clientId": client_id, "deliveryState": "answered"}
+            if not self.catalog_ready(t):
+                receipt.update(delivery="waitingCatalog", intervention=req.get("intervention", False))
+                self.state.save()
+                return {"clientId": client_id, "deliveryState": "waitingCatalog", "startedTurn": False}
+            if resume_catalog:
+                self.message_delivery(t, client_id, "steeringReceived" if t.get("status", {}).get("type") == "active" else "received")
         if external_action and action in ("rename", "archive", "restore", "read_archive", "interrupt"):
             async with self.locks.setdefault("catalog", asyncio.Lock()):
                 async with self.locks.setdefault(tid, asyncio.Lock()):
@@ -825,6 +1001,9 @@ class Service(WorkspaceMoves):
         if action == "archives" and not self.state.connected:
             return {"archived": {tid: t for tid, t in self.state.data["archived"].items() if self.owns_thread(tid)}}
         if not self.state.connected and not external_action:
+            if action == "send":
+                self.message_failure(self.state.thread(req["threadId"]), req["clientId"],
+                                     "The provider was disconnected before processing began.")
             raise RpcError(self.state.error or "Codex is disconnected")
         if action in ("create_agent", "start") and req.get("provider", "codex") == "codex" and self.private_codex and not self.using_private:
             raise RpcError("Existing Codex agents must finish before creating a new isolated agent; their chat and approvals remain available")
@@ -991,7 +1170,18 @@ class Service(WorkspaceMoves):
                 return result
         if action == "send":
             async with self.locks.setdefault(req["threadId"], asyncio.Lock()):
-                return await self.send_message(req["threadId"], req["text"], req.get("clientId"), req.get("intervention", False))
+                t = self.state.thread(req["threadId"])
+                try:
+                    result = await self.send_message(req["threadId"], req["text"], req["clientId"], req.get("intervention", False))
+                except ValueError as error:
+                    self.message_failure(t, req["clientId"], str(error))
+                    raise
+                except (Exception, asyncio.CancelledError):
+                    self.message_failure(t, req["clientId"], "Delivery failed or was not confirmed by the provider.")
+                    raise
+                delivery = "steered" if receipt.get("delivery") == "steeringReceived" else "queued"
+                self.message_delivery(t, req["clientId"], delivery)
+                return {**result, "clientId": req["clientId"], "deliveryState": delivery}
         if action == "interrupt":
             tid = req["threadId"]
             t = self.state.thread(tid)
@@ -1027,7 +1217,7 @@ class Service(WorkspaceMoves):
         if t.get("canAcceptDirectInput") is False:
             raise ValueError("Codex does not allow direct input to this agent; use its parent chat")
         params = {"threadId": tid, "input": [{"type": "text", "text": text, "text_elements": []}]}
-        config = effective_config(self.state.data, "thread:" + tid)
+        config = self.reconcile_model(t)
         profile = self.state.data.get("projectProfiles", {}).get(project_root(t), {})
         worktree = t.get("agentWorktree")
         if config["useWorktree"] and profile.get("gitRoot") and not worktree and t.get("status", {}).get("type") != "active":
@@ -1107,6 +1297,13 @@ class Service(WorkspaceMoves):
                 await self.subscribe(tid)
             if not t.get("turnId"):
                 raise ValueError("Active turn is not available yet; refresh before sending")
+            watch = t.get("firstProviderWatch")
+            if watch and watch.get("turnId") == t["turnId"]:
+                if watch.get("reported"):
+                    raise ValueError("The previous turn has no provider activity. Check or interrupt it before retrying.")
+                if client_id and client_id not in watch["clientIds"]:
+                    watch["clientIds"].append(client_id)
+                    self.state.save()
             params["expectedTurnId"] = t["turnId"]
             result = await self.rpc.call("turn/steer", params)
         else:
@@ -1131,6 +1328,7 @@ class Service(WorkspaceMoves):
                 params["effort"] = config["effort"]
             if config["tier"]:
                 params["serviceTier"] = None if config["tier"] == "default" else config["tier"]
+            started_at = time.time()
             result = await self.rpc.call("turn/start", params)
             if params.get("cwd"):
                 t["cwd"] = params["cwd"]
@@ -1143,10 +1341,13 @@ class Service(WorkspaceMoves):
             # Notifications can arrive before the response. Never overwrite a completed turn.
             turn = result.get("turn", {})
             if turn.get("status") == "inProgress" and t.get("lastCompletedTurnId") != turn["id"]:
+                t["firstProviderWatch"] = {"turnId": turn["id"], "startedAt": started_at,
+                    "deadline": started_at + 60, "clientIds": [client_id] if client_id else [],
+                    "answered": (t.get("lastProviderReplyAt") or 0) >= started_at}
                 t["turnId"] = turn["id"]
                 if t.get("status", {}).get("type") != "active":
                     t.update(status={"type": "active", "activeFlags": []}, startedAt=turn.get("startedAt") or time.time())
-        self.state.dirty = True
+        self.state.save()
         return result
 
     async def client(self, reader, writer):
@@ -1206,6 +1407,7 @@ class Service(WorkspaceMoves):
         if socket_path.exists():
             socket_path.unlink()
         for t in self.state.data["threads"].values():
+            recover_messages_after_restart(t)
             if t.get("handoffPreparing"):
                 t.update(handoffPreparing=False, status={"type": "idle"}, activity="Handoff preparation was interrupted; inspect the workspace before continuing")
             if t.get("provider") in ("copilot", "opencode") and t.get("status", {}).get("type") == "active":
@@ -1226,6 +1428,7 @@ class Service(WorkspaceMoves):
             "Codex connection": self.connection_loop,
             "State maintenance": self.maintain,
             "Provider watchdog": self.watch_providers,
+            "Queued messages": self.monitor_catalog_queue,
             "Processes": self.monitor_processes,
             "Workspace": self.monitor_workspace,
             "Files": self.monitor_files,
