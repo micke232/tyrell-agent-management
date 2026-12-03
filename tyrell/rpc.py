@@ -15,6 +15,41 @@ class ProviderUnavailableBeforeSend(RpcError):
     """The prompt has not been submitted to the provider."""
 
 
+class DeltaBatch:
+    """Combine adjacent deltas in one loop tick and flush before a control event."""
+    LIMIT = 30000
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.pending = None
+        self.parts = []
+        self.callback = None
+
+    def add(self, method, params):
+        text = params.get("delta")
+        if not isinstance(text, str) or not params.get("itemId"):
+            self.flush()
+            self.emit(method, params)
+            return
+        key = method, {name: value for name, value in params.items() if name != "delta"}
+        if key != self.pending or len(self.parts) >= 64:
+            self.flush()
+            self.pending = key
+            self.callback = asyncio.get_running_loop().call_soon(self.flush)
+        self.parts.append(text[-self.LIMIT:])
+
+    def flush(self):
+        if self.callback:
+            self.callback.cancel()
+            self.callback = None
+        if self.pending is None:
+            return
+        method, params = self.pending
+        parts, self.parts = self.parts, []
+        self.pending = None
+        self.emit(method, {**params, "delta": "".join(parts)[-self.LIMIT:]})
+
+
 class Rpc:
     def __init__(self, command, on_event, on_request, env=None, owner=None):
         self.owner = owner
@@ -103,12 +138,23 @@ class Rpc:
             self.stderr = (self.stderr + chunk.decode(errors="replace"))[-4000:]
 
     async def read(self):
+        batch = DeltaBatch(self.on_event)
+        frames = 0
         try:
             while True:
                 line = await self.websocket.read() if self.websocket else await self.process.stdout.readline()
                 if not line:
                     break
                 value = json.loads(line)
+                frames += 1
+                method = value.get("method")
+                if ("id" not in value and method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+                                                     "item/plan/delta", "item/commandExecution/outputDelta")):
+                    batch.add(method, value.get("params", {}))
+                    if frames % 64 == 0:
+                        await asyncio.sleep(0)
+                    continue
+                batch.flush()
                 if "method" in value:
                     if "id" in value:
                         self.on_request(value)
@@ -121,12 +167,17 @@ class Rpc:
                             f.set_exception(RpcError(value["error"].get("message", str(value["error"]))))
                         else:
                             f.set_result(value.get("result", {}))
+                if frames % 64 == 0:
+                    await asyncio.sleep(0)
         except asyncio.IncompleteReadError:
             pass
         finally:
-            for f in self.pending.values():
-                if not f.done():
-                    f.set_exception(RpcError("Codex server disconnected. " + self.stderr[-500:]))
+            try:
+                batch.flush()
+            finally:
+                for f in self.pending.values():
+                    if not f.done():
+                        f.set_exception(RpcError("Codex server disconnected. " + self.stderr[-500:]))
 
     async def close(self):
         async with self.closing:

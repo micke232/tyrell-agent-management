@@ -1,6 +1,7 @@
 """Display only time estimates explicitly supplied by the agent with its plan."""
 import re
 import time
+from functools import lru_cache
 
 
 PROGRESS_CONTEXT = """The user requires a visible plan for EVERY request, even a single
@@ -74,6 +75,11 @@ def conversation_text(item):
     text = item.get("text", "")
     if item.get("type") != "agentMessage":
         return text
+    return agent_conversation_text(text)
+
+
+@lru_cache(maxsize=256)
+def agent_conversation_text(text):
     match = plan_match(text)
     if not match:
         # Avoid flashing the beginning of a checklist while it is streaming.

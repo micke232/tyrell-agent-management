@@ -143,6 +143,8 @@ class State:
         })
 
     def merge_thread(self, info, history=False, collection="threads"):
+        previous = self.data[collection].get(info["id"])
+        before = previous.copy() if previous is not None and not history else None
         t = self.thread(info["id"], collection)
         old_status = t.get("status", {}).get("type")
         for key in ("cwd", "model", "reasoningEffort", "status", "updatedAt", "createdAt", "canAcceptDirectInput", "parentThreadId"):
@@ -183,7 +185,8 @@ class State:
             t["turnId"] = None
             if old_status == "active":
                 t["endedAt"] = time.time()
-        self.dirty = True
+        if before is None or t != before:
+            self.dirty = True
         return t
 
     def put_item(self, thread, item, read_plan=True, historical=False):
@@ -307,7 +310,7 @@ class State:
             t["activity"] = (item_text(p["item"]).split("\n")[0] or p["item"].get("type", "Working"))[:160]
         elif method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/plan/delta", "item/commandExecution/outputDelta"):
             iid = p["itemId"]
-            item = next((i for i in t["items"] if i["id"] == iid), None)
+            item = next((i for i in reversed(t["items"]) if i["id"] == iid), None)
             if item is None:
                 item = {"id": iid, "type": "agentMessage" if "agentMessage" in method else "reasoning", "text": ""}
                 t["items"].append(item)

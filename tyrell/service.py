@@ -8,6 +8,7 @@ import shutil
 import sys
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 from .rpc import ProviderUnavailableBeforeSend, Rpc, RpcError
@@ -72,6 +73,7 @@ class Service(WorkspaceMoves):
         self.opencode = OpenCodeRuntime(self.state, self.directory, self.on_request)
         self.opencode.owner = self.owned_processes
         self.process_inventory = {}
+        self.snapshot_frames = OrderedDict()
         self.installation = {}
         self.codex_quota = {}
         self.quota_due = 0
@@ -83,6 +85,7 @@ class Service(WorkspaceMoves):
         self.tool_started = {}
         self.workspace_git = {}
         self.workspace_requested = None
+        self.workspace_requested_at = 0
         self.files_requested = None
         self.setup_requested = None
         self.files_browser = None
@@ -96,9 +99,11 @@ class Service(WorkspaceMoves):
             entity = self.state.data["threads"].get(tid) or self.state.data["archived"].get(tid) or {}
             # Older Hub agents predate the managed flag. A Hub-created worktree
             # is ownership evidence; merely appearing in the old catalog is not.
-            worktree = entity.get("agentWorktree", {}).get("root")
+            if entity.get("managed") or tid in task_threads:
+                return True
+            worktree = (entity.get("agentWorktree") or {}).get("root")
             legacy_owned = bool(worktree and (self.directory / "worktrees").resolve() in Path(worktree).resolve().parents)
-            if entity.get("managed") or legacy_owned or tid in task_threads:
+            if legacy_owned:
                 return True
             tid = entity.get("parentThreadId")
         return False
@@ -289,7 +294,8 @@ class Service(WorkspaceMoves):
         for info in threads:
             if not self.owns_thread(info["id"]) and not self.adopt_child(info):
                 continue
-            self.state.data["archived"].pop(info["id"], None)
+            if self.state.data["archived"].pop(info["id"], None) is not None:
+                self.state.dirty = True
             if not self.state.thread(info["id"]).get("workspaceMovePending"):
                 self.state.merge_thread(info)
         for tid, t in list(self.state.data["threads"].items()):
@@ -303,6 +309,7 @@ class Service(WorkspaceMoves):
                 t = self.state.data["threads"].get(task.get("threadId"), {})
                 if t.get("status", {}).get("type") != "active" and t.get("lastTurnStatus"):
                     task["status"] = t["lastTurnStatus"]
+                    self.state.dirty = True
 
     async def archives(self):
         infos = await self.pages("thread/list", {"archived": True, "limit": 100, "sortKey": "updated_at", "sourceKinds": SOURCE_KINDS})
@@ -533,7 +540,7 @@ class Service(WorkspaceMoves):
     async def monitor_workspace(self):
         while not self.stop.is_set():
             cwd = self.workspace_requested
-            if cwd:
+            if cwd and time.monotonic() - self.workspace_requested_at < 10:
                 try:
                     values = (await git_bytes(cwd, 'rev-parse', '--abbrev-ref', 'HEAD', '--absolute-git-dir', '--git-common-dir')).decode().splitlines()
                     branch, git_dir, common_dir = values
@@ -759,6 +766,7 @@ class Service(WorkspaceMoves):
                 entity = None
             if entity:
                 self.workspace_requested = workspace_root(entity)
+                self.workspace_requested_at = time.monotonic()
             if req.get("view") == "setup" and entity:
                 self.setup_requested = (project_root(entity), time.monotonic())
             if req.get("view") == "files" and entity:
@@ -779,9 +787,10 @@ class Service(WorkspaceMoves):
                 snapshot[collection] = {tid: {**t, "waitingAfterPlan": bool(plan_only_stop(t, t.get("items", [])))}
                                         for tid, t in snapshot[collection].items()}
             if not req.get("full"):
+                include_files = not req.get("conditional") or req.get("view") == "files"
                 for collection in ("threads", "archived", "hiddenThreads"):
                     snapshot[collection] = {tid: {**t, "items": t.get("items", []) if tid == req.get("threadId") else [],
-                                                 "changedFiles": t.get("changedFiles", {}) if tid == req.get("threadId") else {}}
+                                                 "changedFiles": t.get("changedFiles", {}) if include_files and tid == req.get("threadId") else {}}
                                             for tid, t in snapshot[collection].items()}
             jobs = background_jobs(self.directory)
             for job in jobs:
@@ -1418,6 +1427,33 @@ class Service(WorkspaceMoves):
         self.state.save()
         return result
 
+    def snapshot_frame(self, request, snapshot):
+        """Do not encode or transmit an unchanged negotiated snapshot again."""
+        key = tuple(request.get(field) for field in ("threadId", "view", "filesRoot", "filesScope"))
+        if any(value is not None and not isinstance(value, str) for value in key):
+            raise ValueError("Invalid snapshot selection")
+        previous = self.snapshot_frames.get(key)
+        if previous is not None:
+            old, token, frame = previous
+            if old == snapshot:
+                self.snapshot_frames.move_to_end(key)
+                if request.get("snapshotVersion") == token:
+                    return b'{"result":{"notModified":true}}\n'
+                return frame
+        token = uuid.uuid4().hex
+        frame = (json.dumps({"result": {**snapshot, "snapshotVersion": token}}, ensure_ascii=False) + "\n").encode()
+        if len(frame) <= 2 * 1024 * 1024:
+            # Keep an independent comparison value: State mutates nested dicts in place.
+            old = json.loads(frame)["result"]
+            old.pop("snapshotVersion")
+            self.snapshot_frames[key] = (old, token, frame)
+            self.snapshot_frames.move_to_end(key)
+            while len(self.snapshot_frames) > 4:
+                self.snapshot_frames.popitem(last=False)
+        else:
+            self.snapshot_frames.pop(key, None)
+        return frame
+
     async def client(self, reader, writer):
         try:
             while True:
@@ -1428,9 +1464,12 @@ class Service(WorkspaceMoves):
                     request = json.loads(line)
                     result = await self.dispatch(request)
                     response = {"result": result}
+                    frame = (self.snapshot_frame(request, result)
+                             if request.get("action") == "snapshot" and request.get("conditional") and not request.get("full")
+                             else (json.dumps(response, ensure_ascii=False) + "\n").encode())
                 except Exception as error:
-                    response = {"error": str(error)}
-                writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode())
+                    frame = (json.dumps({"error": str(error)}, ensure_ascii=False) + "\n").encode()
+                writer.write(frame)
                 await writer.drain()
         except (OSError, ValueError):
             pass

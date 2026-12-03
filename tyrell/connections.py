@@ -129,6 +129,7 @@ class CopilotConnection:
         from .rpc import RpcError
         failures = 0
         quota, quota_due = {}, 0
+        models, models_due, pid = [], 0, None
         while not stop.is_set():
             if self.wake.is_set():
                 self.wake.clear()
@@ -137,10 +138,15 @@ class CopilotConnection:
                 try:
                     await runtime.ensure()
                     await runtime.call("ping", {}, timeout=5)
-                    result = await runtime.call("models.list", {}, timeout=10)
-                    models = [{"id": model["id"], "name": model.get("name") or model["id"]}
-                              for model in result.get("models", [])
-                              if isinstance(model, dict) and isinstance(model.get("id"), str)]
+                    if runtime.process.pid != pid:
+                        pid, models_due, quota_due = runtime.process.pid, 0, 0
+                        quota = {}
+                    if time.monotonic() >= models_due:
+                        result = await runtime.call("models.list", {}, timeout=10)
+                        models = [{"id": model["id"], "name": model.get("name") or model["id"]}
+                                  for model in result.get("models", [])
+                                  if isinstance(model, dict) and isinstance(model.get("id"), str)]
+                        models_due = time.monotonic() + (60 if models else 10)
                     if time.monotonic() >= quota_due:
                         try:
                             quota = copilot_quota(await runtime.call("account.getQuota", {}, timeout=5))

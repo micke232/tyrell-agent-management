@@ -1,12 +1,13 @@
 """Copilot's shared framed JSON-RPC transport and provider-owned sessions."""
 import asyncio
+from contextlib import suppress
 import contextlib
 import json
 import time
 import uuid
 
 from .connections import CopilotProbe, copilot_executable, normalize_host
-from .rpc import ProviderUnavailableBeforeSend, RpcError
+from .rpc import DeltaBatch, ProviderUnavailableBeforeSend, RpcError
 from .provider_runtime import ProviderRuntime
 from .state import retain_latest_message
 
@@ -90,6 +91,12 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 future.exception()
 
     async def read(self):
+        def emit_delta(method, params):
+            tid = params.pop("threadId")
+            self.emit(tid, method, **params)
+
+        batch = DeltaBatch(emit_delta)
+        frames = 0
         try:
             while True:
                 header = await self.process.stdout.readuntil(b"\r\n\r\n")
@@ -100,6 +107,20 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 if not 0 < size <= 4 * 1024 * 1024:
                     raise ValueError("Message too large")
                 message = json.loads(await self.process.stdout.readexactly(size))
+                frames += 1
+                if message.get("method") == "session.event" and "id" not in message:
+                    params = message.get("params") or {}
+                    event = params.get("event") or {}
+                    tid = "copilot-" + str(params.get("sessionId", ""))
+                    if tid in self.sessions and event.get("type") == "assistant.message_delta":
+                        data = event.get("data") or {}
+                        self.state.thread(tid)["lastProviderEvent"] = time.time()
+                        batch.add("item/agentMessage/delta", {"threadId": tid,
+                                  "itemId": data.get("messageId") or event.get("id"), "delta": data.get("deltaContent", "")})
+                        if frames % 64 == 0:
+                            await asyncio.sleep(0)
+                        continue
+                batch.flush()
                 if "method" in message:
                     await self.incoming(message)
                 else:
@@ -109,7 +130,11 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                             future.set_exception(RpcError("Copilot rejected the request (code %s)" % message["error"].get("code", "unknown")))
                         else:
                             future.set_result(message.get("result", {}))
+                if frames % 64 == 0:
+                    await asyncio.sleep(0)
         except (Exception, asyncio.CancelledError):
+            with suppress(Exception):
+                batch.flush()
             self.auth = {}
             for future in self.pending.values():
                 if not future.done():

@@ -16,7 +16,15 @@ import termios
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("TYRELL_BENCH_ROOT") or Path(__file__).resolve().parents[1])
+
+
+def cpu_seconds(pid):
+    value = subprocess.check_output(["ps", "-p", str(pid), "-o", "time="], text=True).strip()
+    seconds = 0.0
+    for field in value.split(":"):
+        seconds = seconds * 60 + float(field)
+    return seconds
 
 
 def check():
@@ -33,8 +41,11 @@ def check():
         server.bind(str(root/'service.sock'))
         server.listen()
         server.settimeout(.1)
+        revision = 0
+        snapshot_bytes = 0
 
         def serve():
+            nonlocal snapshot_bytes
             while not stop.is_set():
                 try:
                     connection, _ = server.accept()
@@ -43,8 +54,14 @@ def check():
                 with connection, connection.makefile('rb') as reader:
                     request = json.loads(reader.readline())
                     with lock:
-                        response = snapshot if request['action'] == 'snapshot' else {}
+                        if request['action'] == 'snapshot' and request.get('conditional'):
+                            token = str(revision)
+                            response = {'notModified': True} if request.get('snapshotVersion') == token else {**snapshot, 'snapshotVersion': token}
+                        else:
+                            response = snapshot if request['action'] == 'snapshot' else {}
                         data = json.dumps({'result': response}).encode() + b'\n'
+                        if request['action'] == 'snapshot':
+                            snapshot_bytes += len(data)
                     try:
                         connection.sendall(data)
                     except BrokenPipeError:
@@ -96,7 +113,11 @@ def check():
             wait(lambda: frame().get('renders', 0) > 0, 'dashboard first frame')
             time.sleep(.8)
             first = frame()['renders']
+            idle_cpu = cpu_seconds(child.pid)
+            idle_bytes = snapshot_bytes
             time.sleep(1.1)
+            idle_bytes = snapshot_bytes - idle_bytes
+            idle_cpu = cpu_seconds(child.pid) - idle_cpu
             idle_renders = frame()['renders'] - first
             assert idle_renders <= 1, ('Redundant idle repaints', idle_renders)
             draft, inputs, replies = '', [], []
@@ -113,6 +134,7 @@ def check():
                     thread['status'] = {'type': 'active', 'activeFlags': []}
                     thread['plan'] = [{'step': marker, 'status': 'inProgress'}]
                     thread['items'].append({'id': 'fresh-'+str(i), 'type': 'agentMessage', 'text': marker})
+                    revision += 1
                 start = time.monotonic()
                 wait(lambda: marker in frame().get('text', []), 'incoming reply')
                 replies.append((time.monotonic() - start) * 1000)
@@ -120,11 +142,13 @@ def check():
             typing = []
             with lock:
                 thread['status'] = {'type': 'idle'}
+                revision += 1
             time.sleep(.7)
             first = frame()['renders']
             time.sleep(1.9)
             cursor_only_renders = frame()['renders'] - first
             assert cursor_only_renders <= 1, ('Cursor blinking repainted history', cursor_only_renders)
+            typing_cpu = cpu_seconds(child.pid)
             for char in ' ordinary typing åäö':
                 draft += char
                 start = time.monotonic()
@@ -132,6 +156,7 @@ def check():
                 wait(lambda: frame().get('buffer') == draft, 'ordinary typing')
                 typing.append((time.monotonic() - start) * 1000)
                 time.sleep(.025)
+            typing_cpu = cpu_seconds(child.pid) - typing_cpu
             assert max(typing) < 200, typing
             fixed_statuses = frame()['statusPairs']
             os.write(master, b'\x1b[21~')
@@ -152,11 +177,24 @@ def check():
             wait(lambda: frame().get('appearance') == {} and frame().get('basePair') == [252, 234], 'restore default colors')
             assert frame()['statusPairs'] == fixed_statuses
             assert frame()['buffer'] == draft
+            os.write(master, b'\x1b')
+            wait(lambda: frame().get('panel') != 'APPEARANCE', 'exit appearance')
+            if frame().get('panel'):
+                os.write(master, b'\x1b')
+                wait(lambda: frame().get('panel') is None, 'return to chat')
+            start = time.monotonic()
+            os.write(master, b' USER_RECEIPT_VISIBLE\r')
+            wait(lambda: any('USER_RECEIPT_VISIBLE' in row for row in frame().get('text', [])), 'local user receipt')
+            receipt_ms = (time.monotonic() - start) * 1000
             print('PASS real curses color picker, saved color pair, reset and unchanged status colors')
             assert max(inputs) < 350, inputs
             assert max(replies) < 900, replies
             print(json.dumps({'startup': 'animated, green, waits for key', 'idle_renders_in_1_1s': idle_renders,
                               'cursor_only_history_repaints': cursor_only_renders,
+                              'idle_cpu_ms_in_1_1s': round(idle_cpu * 1000, 2),
+                              'idle_snapshot_bytes_in_1_1s': idle_bytes,
+                              'typing_cpu_ms_for_20_keys': round(typing_cpu * 1000, 2),
+                              'local_user_receipt_ms': round(receipt_ms, 2),
                               'ordinary_typing_ms': {'median': round(statistics.median(typing), 2), 'max': round(max(typing), 2)},
                               'input_under_mouse_burst_ms': {'median': round(statistics.median(inputs), 2), 'max': round(max(inputs), 2)},
                               'snapshot_to_visible_reply_ms': {'median': round(statistics.median(replies), 2), 'max': round(max(replies), 2)}}, indent=2))

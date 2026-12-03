@@ -234,7 +234,7 @@ class TimelineCache:
         current, rows = {}, []
         for index, item in enumerate(items):
             key = item.get("id") or ("position", index)
-            signature = (item.get("type"), item.get("text"), item.get("delivery"))
+            signature = (item.get("type"), item.get("text"), item.get("delivery"), item.get("clientId"))
             cached = self.entries.get(key)
             if cached is None or cached[0] != signature:
                 cached = (signature, timeline([item], width, view, wrap, crop))

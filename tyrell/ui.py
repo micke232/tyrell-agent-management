@@ -236,6 +236,9 @@ class Dashboard:
         self.timeline_key = None
         self.timeline_rows = []
         self.timeline_length = 0
+        self.row_signature = None
+        self.coalesce_hover = False
+        self.pending_hover = None
         self.mouse_enabled = True
         self.native_terminal = os.environ.get("TERM_PROGRAM") == "Apple_Terminal"
         self.native_selecting = False
@@ -284,22 +287,33 @@ class Dashboard:
         self.process_scroll = 0
 
     def polling(self):
+        previous_context, token, last_error = None, None, None
         while not self.stopped.is_set():
+            self.refresh_requested.clear()
             try:
-                selected = self.selected
-                snapshot = request(self.directory, "snapshot", view=self.view,
-                                   filesRoot=self.files.locations.get(selected, {}).get("root") if self.view == "files" else None,
-                                   filesScope=self.files.locations.get(selected, {}).get("scope", "working"),
+                selected, view, root, scope = context = self.poll_context()
+                snapshot = request(self.directory, "snapshot", view=view, filesRoot=root, filesScope=scope,
+                                   conditional=True, snapshotVersion=token if context == previous_context else None,
                                    threadId=selected.split(":", 1)[1] if selected and not selected.startswith("task:") else None)
-                if selected != self.selected:
-                    continue  # A response for the previous agent omits the new agent's history.
-                self.updates.put(("snapshot_for", (selected, snapshot)))
+                if context != self.poll_context():
+                    continue
+                last_error = None
+                if not snapshot.get("notModified"):
+                    previous_context, token = context, snapshot.pop("snapshotVersion", None)
+                    self.updates.put(("snapshot_for", (context, snapshot)))
             except Exception as error:
-                self.updates.put(("offline", str(error)))
+                previous_context, token = None, None
+                if str(error) != last_error:
+                    last_error = str(error)
+                    self.updates.put(("offline", last_error))
             thread = self.current()
             delay = 0.15 if self.is_active(thread) or self.pending_messages else 0.5
             self.refresh_requested.wait(delay)
-            self.refresh_requested.clear()
+
+    def poll_context(self):
+        selected, view = self.selected, self.view
+        location = self.files.locations.get(selected, {})
+        return selected, view, location.get("root") if view == "files" else None, location.get("scope", "working")
 
     def worker(self):
         while not self.stopped.is_set():
@@ -360,8 +374,8 @@ class Dashboard:
             except queue.Empty:
                 break
             if kind == "snapshot_for":
-                selected, value = value
-                if selected != self.selected:
+                context, value = value
+                if context != self.poll_context():
                     continue
                 kind = "snapshot"
             changed = changed or kind != "snapshot" or value != self.data
@@ -510,11 +524,13 @@ class Dashboard:
                     self.switch("thread:" + tid)
                     self.notice = "Agent restored to the sidebar"
         collection, prefix = {"agents": ("threads", "thread:"), "archive": ("archived", "archive:"), "hidden": ("hiddenThreads", "hidden:")}[self.browse]
-        threads = self.data.get(collection, {}).values()
-        self.rows = [(prefix + t["id"], t) for t in threads]
+        rows = [(prefix + t["id"], t) for t in self.data.get(collection, {}).values()]
         if self.browse == "agents":
-            self.rows += [("task:" + t["id"], t) for t in self.data.get("tasks", []) if not t.get("threadId")]
-        self.rows.sort(key=lambda row: (unicodedata.normalize("NFC", row[1].get("name") or row[1].get("title") or "Unnamed").casefold(), row[0]))
+            rows += [("task:" + t["id"], t) for t in self.data.get("tasks", []) if not t.get("threadId")]
+        signature = tuple((key, id(t), t.get("name"), t.get("title")) for key, t in rows)
+        if signature != self.row_signature:
+            rows.sort(key=lambda row: (unicodedata.normalize("NFC", row[1].get("name") or row[1].get("title") or "Unnamed").casefold(), row[0]))
+            self.rows, self.row_signature = rows, signature
         if self.selected and not any(key == self.selected for key, _ in self.rows):
             # A snapshot can arrive before a just-created task; only clear known removed chats.
             if self.selected.startswith("thread:") and self.selected[7:] in self.data.get("hidden", []):
@@ -960,7 +976,8 @@ class Dashboard:
         if self.history_context != history_context:
             self.clear_selection()
             self.history_context = history_context
-        cache_key = (self.selected, self.view, content_width, tuple((i.get("id"), i.get("type"), i.get("text"), i.get("delivery")) for i in items))
+        cache_key = (self.selected, self.view, content_width,
+                     tuple((i.get("id"), i.get("type"), i.get("text"), i.get("delivery"), i.get("clientId")) for i in items))
         if cache_key != self.timeline_key and not self.selection_dragging:
             self.timeline_rows = self.timeline_cache.render(items, content_width, self.view, wrap, crop, self.selected)
             if self.history_snapshot is not None and self.selection_anchor is not None and self.selection_end is not None:
@@ -1494,10 +1511,11 @@ class Dashboard:
                         self.focus = "chat"
                         self.notice = "Text pasted. Press Enter to send."
                     self.paste_buffer, self.pasting = "", False
-            return
+                    return True
+            return False
         if self.escape:
             if not isinstance(key, str):
-                return
+                return False
             self.escape += key
             self.escape_at = time.monotonic()
             newlines = ("\x1b[13;2u", "\x1b[27;2;13~", "\x1b[13;2~", "\x1b\r", "\x1b\n")
@@ -1508,9 +1526,10 @@ class Dashboard:
                 # Legacy X10 reports contain three coordinate bytes after the prefix.
                 if len(self.escape) == 6:
                     button, x, y = (ord(c) - 32 for c in self.escape[3:])
-                    if self.mouse_enabled:
-                        self.mouse(button, x - 1, y - 1)
                     self.escape = ""
+                    if self.mouse_enabled:
+                        return self.mouse(button, x - 1, y - 1)
+                    return False
             elif self.escape == "\x1b[200~":
                 self.pasting, self.escape = True, ""
             elif self.escape in self.key_sequences:
@@ -1522,7 +1541,8 @@ class Dashboard:
                     legacy = re.fullmatch(r"\x1b\[(\d+);(\d+);(\d+)M", self.escape)
                     if match and self.mouse_enabled:
                         if match[4] == "M":
-                            self.mouse(int(match[1]), int(match[2]) - 1, int(match[3]) - 1)
+                            self.escape = ""
+                            return self.mouse(int(match[1]), int(match[2]) - 1, int(match[3]) - 1)
                         else:
                             self.finish_selection(int(match[2]) - 1, int(match[3]) - 1)
                     elif legacy and self.mouse_enabled:
@@ -1548,11 +1568,32 @@ class Dashboard:
             else:
                 self.escape = ""
                 self.key("\x1b")
-            return
+            return not self.escape
         if key == "\x1b":
             self.escape, self.escape_at = key, time.monotonic()
-            return
+            return False
         self.key(key)
+
+    def input_burst(self, screen, first_key):
+        """Bound input work per frame and apply only the final hover coordinates."""
+        self.coalesce_hover = True
+        changed = False
+        try:
+            changed = self.input_key(first_key) is not False
+            screen.timeout(0)
+            deadline = time.monotonic() + .008
+            for _ in range(2047):
+                if time.monotonic() >= deadline:
+                    break
+                changed |= self.input_key(screen.get_wch()) is not False
+        except curses.error:
+            pass
+        finally:
+            self.coalesce_hover = False
+            if self.pending_hover is not None:
+                point, self.pending_hover = self.pending_hover, None
+                self.update_pointer(*point)
+        return changed
 
     def native_selection_mode(self):
         return (self.native_terminal and self.native_copy_mode and self.focus == "history" and self.view == "chat"
@@ -1626,6 +1667,15 @@ class Dashboard:
             self.pointer_shape = shape
 
     def mouse(self, button, x, y):
+        if button == 35 and self.panel != "APPEARANCE":
+            if self.coalesce_hover:
+                self.pending_hover = (x, y)
+            else:
+                self.update_pointer(x, y)
+            return False
+        if self.pending_hover is not None:
+            self.update_pointer(*self.pending_hover)
+            self.pending_hover = None
         self.update_pointer(x, y)
         options = self.command_options()
         if options:
@@ -1934,6 +1984,7 @@ class Dashboard:
         repaint_native = True
         native_size = None
         last_cursor_phase = None
+        last_active_frame = None
         try:
             while not self.stopped.is_set():
                 frame_started = time.monotonic()
@@ -1965,8 +2016,10 @@ class Dashboard:
                 # Native Cmd+C belongs to Terminal. Leave its selection intact by
                 # keeping the displayed frame still until keyboard input or resize.
                 active = self.is_active(self.current())
+                active_frame = int(frame_started / .35) if active else None
                 pulse = self.cursor_blink_phase(frame_started)
-                if (repaint_native or size != native_size or (not native_mode and (updated or active))):
+                if (repaint_native or size != native_size or
+                        (not native_mode and (updated or active_frame != last_active_frame))):
                     self.render(screen)
                 elif not native_mode and pulse != last_cursor_phase:
                     # Cursor visibility is a terminal operation; do not redraw the
@@ -1976,23 +2029,19 @@ class Dashboard:
                     except curses.error:
                         pass
                 last_cursor_phase = pulse
+                last_active_frame = active_frame
                 native_size = size
                 repaint_native = False
                 received_input = False
+                input_changed = False
                 try:
                     key = screen.get_wch()
                     received_input = True
-                    repaint_native = True
-                    self.input_key(key)
-                    screen.timeout(0)
-                    # Drain bursts before repainting; a trackpad can send many reports.
-                    deadline = time.monotonic() + 0.008
-                    while time.monotonic() < deadline:
-                        self.input_key(screen.get_wch())
+                    input_changed = self.input_burst(screen, key)
                 except curses.error:
                     continue
                 finally:
-                    if received_input:
+                    if input_changed:
                         # Display keystrokes before the frame-rate limiter waits.
                         self.render(screen)
                         last_cursor_phase = self.cursor_blink_phase()

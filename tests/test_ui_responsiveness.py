@@ -66,7 +66,7 @@ class ResponsivenessTests(unittest.TestCase):
 
     def test_already_queued_snapshot_for_previous_agent_is_discarded(self):
         ui, _ = fixture()
-        ui.updates.put(('snapshot_for', ('thread:other', {'threads': {}})))
+        ui.updates.put(('snapshot_for', (('thread:other', 'chat', None, 'working'), {'threads': {}})))
         ui.update()
         self.assertEqual(ui.current()['id'], 'fixture')
 
@@ -74,11 +74,11 @@ class ResponsivenessTests(unittest.TestCase):
         import copy
         ui, _ = fixture()
         snapshot = copy.deepcopy(ui.data)
-        ui.updates.put(('snapshot_for', (ui.selected, snapshot)))
+        ui.updates.put(('snapshot_for', (ui.poll_context(), snapshot)))
         self.assertFalse(ui.update())
         snapshot = copy.deepcopy(snapshot)
         snapshot['threads']['fixture']['items'].append({'id': 'new', 'type': 'agentMessage', 'text': 'New reply'})
-        ui.updates.put(('snapshot_for', (ui.selected, snapshot)))
+        ui.updates.put(('snapshot_for', (ui.poll_context(), snapshot)))
         self.assertTrue(ui.update())
         self.assertEqual(ui.current()['items'][-1]['text'], 'New reply')
 
@@ -138,7 +138,7 @@ class ResponsivenessTests(unittest.TestCase):
         with patch('tyrell.ui.request', side_effect=request):
             ui.polling()
         self.assertEqual(calls, ['fixture', 'other'])
-        self.assertEqual(ui.updates.get_nowait(), ('snapshot_for', ('thread:other', {'threads': {}, 'marker': 2})))
+        self.assertEqual(ui.updates.get_nowait(), ('snapshot_for', (ui.poll_context(), {'threads': {}, 'marker': 2})))
         self.assertTrue(ui.updates.empty())
 
     def test_send_and_worker_completion_wake_polling(self):
