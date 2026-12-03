@@ -1,6 +1,7 @@
 """Display only time estimates explicitly supplied by the agent with its plan."""
 import re
 import time
+from functools import lru_cache
 
 
 PROGRESS_CONTEXT = """The user requires a visible plan for EVERY request, even a single
@@ -74,6 +75,11 @@ def conversation_text(item):
     text = item.get("text", "")
     if item.get("type") != "agentMessage":
         return text
+    return agent_conversation_text(text)
+
+
+@lru_cache(maxsize=256)
+def agent_conversation_text(text):
     match = plan_match(text)
     if not match:
         # Avoid flashing the beginning of a checklist while it is streaming.
@@ -142,4 +148,18 @@ def plan_only_stop(thread, items):
     if not any(step["status"] != "completed" for step in message_plan(plans[-1]["text"])[0]):
         return None
     return {"id": "hub-plan-stop-" + str(plans[-1].get("id", "")), "type": "appNotice",
-            "text": "The agent ended its response after publishing a plan. No tool activity was recorded, and no question or approval request was provided. To start the investigation, send a message asking it to continue."}
+            "text": ("The agent published a plan. Tyrell will attempt one continuation."
+                     if thread.get("planContinuation") else
+                     "Paused after publishing a plan. No work was recorded. Send a message to continue.")}
+
+
+def plan_continuation(thread, items):
+    """Only continue explicit implementation requests that produced a plan and no actions."""
+    notice = plan_only_stop(thread, items)
+    if not notice:
+        return None
+    latest = next((item for item in reversed(items) if item.get("type") == "userMessage"), {})
+    text = latest.get("text", "").strip()
+    if re.match(r"^(?:implement(?:era)?|fix(?:a)?|åtgärda|bygg|build|gör|utför)\s", text, re.I):
+        return notice["id"]
+    return None

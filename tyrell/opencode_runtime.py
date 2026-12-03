@@ -12,6 +12,7 @@ import uuid
 
 from .local_http import LocalHTTP, HTTPError
 from .provider_runtime import ProviderRuntime
+from .state import retain_latest_message
 from .rpc import RpcError
 from .paths import reuse_credentials
 
@@ -28,6 +29,7 @@ class OpenCodeRuntime(ProviderRuntime):
     def __init__(self, state, directory, on_request):
         self.state, self.directory, self.on_request = state, Path(directory), on_request
         self.process = self.http = self.reader_task = None
+        self.owner = None
         self.sessions, self.roles, self.part_types = {}, {}, {}
         self.background, self.diff_again = set(), set()
         self.diff_jobs = {}
@@ -38,6 +40,10 @@ class OpenCodeRuntime(ProviderRuntime):
 
     def update(self, status, **details):
         self.status = {'name':'OpenCode','status':status,'connected':status=='connected','models':[],**details}
+
+    @property
+    def healthy(self):
+        return bool(self.process and self.process.returncode is None and self.reader_task and not self.reader_task.done())
 
     def environment(self):
         root = self.directory/'providers/opencode'
@@ -61,8 +67,11 @@ class OpenCodeRuntime(ProviderRuntime):
                 raise RpcError('OpenCode CLI is not installed')
             env = self.environment()
             self.process = await asyncio.create_subprocess_exec(executable,'serve','--hostname','127.0.0.1','--port','0','--pure',
-                cwd=str(self.directory),env=env,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+                cwd=str(self.directory),env=env,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True)
             try:
+                if self.owner:
+                    await self.owner.register(self.process)
                 async def address():
                     while line := await self.process.stdout.readline():
                         match = re.search(rb'http://127\.0\.0\.1:(\d+)',line)
@@ -108,6 +117,7 @@ class OpenCodeRuntime(ProviderRuntime):
         return tuple(result)
 
     async def run(self, stop):
+        failures = 0
         while not stop.is_set():
             try:
                 signature = self.credentials_signature()
@@ -115,6 +125,13 @@ class OpenCodeRuntime(ProviderRuntime):
                 if signature != self.auth_signature and not active:
                     await self.stop_transport()
                     self.auth_signature = signature
+                    failures = 0
+                if failures >= 3 and not self.healthy:
+                    try:
+                        await asyncio.wait_for(stop.wait(), 15)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
                 await self.ensure()
                 result = await self.call('GET','/provider',cwd=str(self.directory))
                 connected = set(result.get('connected',[]))
@@ -124,8 +141,12 @@ class OpenCodeRuntime(ProviderRuntime):
                         for key, model in provider.get('models',{}).items():
                             models.append({'id':provider['id']+'/'+key,'name':provider['id']+' / '+model.get('name',key)})
                 self.update('connected' if models else 'signin',models=models,version=self.version)
+                failures = 0
             except (OSError, ValueError, KeyError, RpcError, asyncio.TimeoutError, asyncio.IncompleteReadError):
                 self.update('offline' if opencode_executable() else 'missing')
+                async with self.start_lock:
+                    await self.stop_transport()
+                failures += 1
             try:
                 await asyncio.wait_for(stop.wait(),15)
             except asyncio.TimeoutError:
@@ -142,8 +163,32 @@ class OpenCodeRuntime(ProviderRuntime):
             for tid in self.sessions.values():
                 t = self.state.thread(tid)
                 if t.get('status',{}).get('type')=='active':
+                    turn_id = t.get('turnId')
                     t['activity'] = 'OpenCode connection lost; the prompt will not be resent'
                     self.finish(tid,'interrupted')
+                    retain_latest_message(t, 'OpenCode disconnected before completing the turn.',
+                                          'disconnect-' + str(turn_id or tid))
+
+    async def check_health(self):
+        now = time.time()
+        for tid, thread in list(self.state.data["threads"].items()):
+            if thread.get("provider") != "opencode" or thread.get("status", {}).get("type") != "active":
+                continue
+            started = thread.get("startedAt") or now
+            activity = thread.get("lastProviderEvent") or 0
+            if (now - max(started, activity) <= (60 if activity < started else 600)
+                    or any(request.get("params", {}).get("threadId") == tid for request in self.state.requests.values())):
+                continue
+            turn_id = thread.get("turnId")
+            retain_latest_message(thread, "OpenCode stopped reporting activity. Review before retrying.",
+                                  "timeout-" + str(turn_id or tid))
+            self.state.dirty = True
+            try:
+                await asyncio.wait_for(self.interrupt(thread), 5)
+            except (OSError, RpcError, asyncio.TimeoutError):
+                async with self.start_lock:
+                    await self.stop_transport()
+                self.finish(tid, "interrupted")
 
     def event(self, event):
         kind, p = event.get('type'), event.get('properties',event.get('data',{}))
@@ -152,6 +197,8 @@ class OpenCodeRuntime(ProviderRuntime):
         if not tid:
             return
         t = self.state.thread(tid)
+        if kind not in ('session.status', 'session.idle'):
+            t["lastProviderEvent"] = time.time()
         if kind == 'message.updated':
             info = p['info']
             self.roles[info['id']] = info.get('role')
@@ -312,6 +359,8 @@ class OpenCodeRuntime(ProviderRuntime):
             await asyncio.gather(self.reader_task,return_exceptions=True)
             self.reader_task=None
         if self.process:
+            if self.owner:
+                await self.owner.cleanup(self.process.pid)
             if self.process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     self.process.terminate()

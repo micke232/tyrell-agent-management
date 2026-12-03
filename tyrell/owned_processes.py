@@ -48,11 +48,16 @@ class OwnedProcesses:
 
     async def refresh(self):
         rows = await table()
+        changed = False
         for group, members in self.groups.items():
             # Never adopt a new process into a group whose recorded leader died.
             if rows.get(int(group)) == members.get(group):
-                members.update({str(pid): row for pid, row in rows.items() if row['group'] == int(group)})
-        self.save()
+                for pid, row in rows.items():
+                    if row['group'] == int(group) and members.get(str(pid)) != row:
+                        members[str(pid)] = row
+                        changed = True
+        if changed:
+            self.save()
 
     async def cleanup(self, group=None):
         rows = await table()

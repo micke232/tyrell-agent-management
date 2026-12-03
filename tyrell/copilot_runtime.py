@@ -1,16 +1,15 @@
-"""Copilot's framed JSON-RPC transport and provider-owned agent sessions.
-
-The connection monitor remains separate. Autonomy is an explicit per-agent setting.
-"""
+"""Copilot's shared framed JSON-RPC transport and provider-owned sessions."""
 import asyncio
+from contextlib import suppress
 import contextlib
 import json
 import time
 import uuid
 
 from .connections import CopilotProbe, copilot_executable, normalize_host
-from .rpc import RpcError
+from .rpc import DeltaBatch, ProviderUnavailableBeforeSend, RpcError
 from .provider_runtime import ProviderRuntime
+from .state import retain_latest_message
 
 
 class CopilotRequestUncertain(RpcError):
@@ -29,18 +28,24 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         self.diff_again = set()
         self.start_lock = asyncio.Lock()
         self.write_lock = asyncio.Lock()
+        self.auth = {}
+
+    @property
+    def healthy(self):
+        return bool(self.auth and self.process and self.process.returncode is None
+                    and self.reader_task and not self.reader_task.done())
 
     async def ensure(self):
         async with self.start_lock:
-            if self.reader_task and not self.reader_task.done():
+            if self.healthy:
                 return
             await self.close()
             executable = copilot_executable()
             if not executable:
                 raise RpcError("Copilot CLI is not installed")
-            await self.start(executable, str(self.directory), host=self.expected_host())
-            self.reader_task = asyncio.create_task(self.read())
             try:
+                await self.start(executable, str(self.directory), host=self.expected_host())
+                self.reader_task = asyncio.create_task(self.read())
                 ping = await self.call("ping", {})
                 if ping.get("protocolVersion") != 3:
                     raise RpcError("This Copilot integration requires CLI protocol 3")
@@ -48,9 +53,14 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 host = normalize_host(auth["host"]) if isinstance(auth.get("host"), str) else None
                 if not auth.get("isAuthenticated") or (self.expected_host() and host != self.expected_host()):
                     raise RpcError("Sign in to Copilot using the configured GitHub host")
-            except Exception:
+                self.auth = {"host": host, "protocolVersion": ping["protocolVersion"]}
+            except BaseException:
                 await self.close()
                 raise
+
+    async def reset(self):
+        async with self.start_lock:
+            await self.close()
 
     async def send(self, message):
         async with self.write_lock:
@@ -72,12 +82,21 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise CopilotRequestUncertain("Copilot request timed out; inspect the agent before retrying")
+        except (OSError, AttributeError) as error:
+            self.auth = {}
+            raise CopilotRequestUncertain("Copilot transport closed; delivery may be incomplete") from error
         finally:
             self.pending.pop(rid, None)
             if future.done() and not future.cancelled():
                 future.exception()
 
     async def read(self):
+        def emit_delta(method, params):
+            tid = params.pop("threadId")
+            self.emit(tid, method, **params)
+
+        batch = DeltaBatch(emit_delta)
+        frames = 0
         try:
             while True:
                 header = await self.process.stdout.readuntil(b"\r\n\r\n")
@@ -88,6 +107,20 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 if not 0 < size <= 4 * 1024 * 1024:
                     raise ValueError("Message too large")
                 message = json.loads(await self.process.stdout.readexactly(size))
+                frames += 1
+                if message.get("method") == "session.event" and "id" not in message:
+                    params = message.get("params") or {}
+                    event = params.get("event") or {}
+                    tid = "copilot-" + str(params.get("sessionId", ""))
+                    if tid in self.sessions and event.get("type") == "assistant.message_delta":
+                        data = event.get("data") or {}
+                        self.state.thread(tid)["lastProviderEvent"] = time.time()
+                        batch.add("item/agentMessage/delta", {"threadId": tid,
+                                  "itemId": data.get("messageId") or event.get("id"), "delta": data.get("deltaContent", "")})
+                        if frames % 64 == 0:
+                            await asyncio.sleep(0)
+                        continue
+                batch.flush()
                 if "method" in message:
                     await self.incoming(message)
                 else:
@@ -97,10 +130,12 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                             future.set_exception(RpcError("Copilot rejected the request (code %s)" % message["error"].get("code", "unknown")))
                         else:
                             future.set_result(message.get("result", {}))
+                if frames % 64 == 0:
+                    await asyncio.sleep(0)
         except (Exception, asyncio.CancelledError):
-            if self.process and self.process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    self.process.terminate()
+            with suppress(Exception):
+                batch.flush()
+            self.auth = {}
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(RpcError("Copilot disconnected; the prompt was not retried"))
@@ -108,7 +143,9 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
                 t = self.state.data["threads"].get(tid)
                 if t and t.get("status", {}).get("type") == "active":
                     self.finish(tid, "interrupted")
+                    retain_latest_message(t, "Copilot disconnected before completing the turn.", "disconnect-" + tid)
             self.sessions.clear()
+            self.tools.clear()
 
     async def incoming(self, message):
         method, p = message["method"], message.get("params", {})
@@ -118,6 +155,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             if orphan and orphan.get("status", {}).get("type") == "active":
                 self.finish(tid, "interrupted")
                 orphan["activity"] = "Orphaned Copilot turn detected and stopped"
+                retain_latest_message(orphan, "An orphaned Copilot turn was stopped.", "orphan-" + tid)
                 self.state.dirty = True
             if "id" in message:
                 await self.send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32601, "message": "Unknown session"}})
@@ -140,11 +178,16 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
 
     def event(self, tid, event):
         kind, data = event.get("type"), event.get("data", {})
-        self.state.thread(tid)['lastProviderEvent'] = time.time()
+        thread = self.state.thread(tid)
+        thread['lastProviderEvent'] = time.time()
         iid = data.get("messageId") or data.get("toolCallId") or event.get("id")
         if kind == "assistant.message_delta":
+            if data.get("deltaContent", "").strip():
+                thread["providerReplyTurnId"] = thread.get("turnId")
             self.emit(tid, "item/agentMessage/delta", itemId=iid, delta=data.get("deltaContent", ""))
         elif kind == "assistant.message":
+            if data.get("content", "").strip():
+                thread["providerReplyTurnId"] = thread.get("turnId")
             self.emit(tid, "item/completed", item={"id": iid, "type": "agentMessage", "text": data.get("content", "")})
         elif kind in ("tool.execution_start", "tool.execution_partial_result", "tool.execution_complete"):
             key = (tid, iid)
@@ -193,10 +236,20 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             self.state.requests.pop("copilot-permission-" + tid + "-" + str(data.get("requestId")), None)
             self.refresh_waiting(tid)
         elif kind == "session.idle":
-            self.finish(tid, "completed")
+            turn_id = thread.get("turnId")
+            if turn_id and thread.get("providerReplyTurnId") != turn_id:
+                retain_latest_message(thread, "Copilot ended the turn without a reply. Review before retrying.",
+                                      "no-reply-" + turn_id)
+                self.finish(tid, "failed")
+            else:
+                self.finish(tid, "completed")
+            self.clear_turn_tools(tid)
         elif kind == "session.error":
-            self.finish(tid, "failed")
             t = self.state.thread(tid)
+            retain_latest_message(t, "Copilot could not complete the turn. Review before retrying.",
+                                  "error-" + str(t.get("turnId") or iid))
+            self.finish(tid, "failed")
+            self.clear_turn_tools(tid)
             t["activity"] = "Copilot provider error"
             self.emit(tid, "item/completed", item={"id": str(uuid.uuid4()), "type": "agentMessage",
                       "text": "Copilot could not complete this turn. Check its connection and model access before retrying."})
@@ -250,6 +303,10 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         await self.configure_access({**t, 'cwd': cwd, 'setupCwd': cwd}, config)
         t['copilotCreated'] = True
 
+    def clear_turn_tools(self, tid):
+        for key in [key for key in self.tools if key[0] == tid]:
+            self.tools.pop(key, None)
+
     async def check_health(self):
         now = time.time()
         for tid, thread in list(self.state.data['threads'].items()):
@@ -258,27 +315,41 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             if thread.get('status', {}).get('type') != 'active':
                 continue
             if tid not in self.sessions or not self.process or self.process.returncode is not None:
+                turn_id = thread.get("turnId")
                 self.finish(tid, 'interrupted')
+                self.clear_turn_tools(tid)
                 thread['activity'] = 'Orphaned Copilot turn recovered; send a new message to continue'
+                retain_latest_message(thread, 'An orphaned Copilot turn was recovered.', 'health-orphan-' + str(turn_id or tid))
                 continue
             if any(r.get('params', {}).get('threadId') == tid for r in self.state.requests.values()):
                 continue
             tool_timeout = max(1, float(self.state.data['settings'].get('providerToolTimeout', 300)))
             expired = any(key[0] == tid and now - tool.get('startedAt', now) > tool_timeout
                           for key, tool in self.tools.items())
-            quiet = now - (thread.get('lastProviderEvent') or thread.get('startedAt') or now) > 600
+            started = thread.get('startedAt') or now
+            last_event = thread.get('lastProviderEvent') or 0
+            quiet = now - max(started, last_event) > (60 if last_event < started else 600)
             if expired or quiet or (thread.get('deliveryUncertainAt') or now) < now - 30:
+                turn_id = thread.get("turnId")
                 try:
                     await self.call('session.abort', {'sessionId': tid[8:]}, timeout=5)
                 except Exception:
                     # This is our own runtime only; all affected turns are interrupted.
-                    await self.close()
+                    await self.reset()
                 self.finish(tid, 'interrupted')
+                # Tool calls belong to the completed turn. Keeping an expired
+                # entry here makes every later turn for the same agent look
+                # timed out immediately, permanently wedging the session.
+                self.clear_turn_tools(tid)
                 thread.pop('deliveryUncertainAt', None)
                 thread['activity'] = 'Provider/tool timeout; cancelled without replaying the prompt'
+                retain_latest_message(thread, 'The provider or tool timed out; the prompt was not replayed.', 'timeout-' + str(turn_id or tid))
 
     async def message(self, t, text, config, context, client_id=None):
-        await self.ensure()
+        try:
+            await self.ensure()
+        except (OSError, RpcError) as error:
+            raise ProviderUnavailableBeforeSend("Copilot runtime is unavailable; prompt has not been sent") from error
         tid = t["id"]
         cwd = t.get("setupCwd") or t["cwd"]
         signature = (cwd, config["model"])
@@ -311,6 +382,7 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
         t["cwd"] = cwd
         turn_id = t.get("turnId") or str(uuid.uuid4())
         if not active:
+            t.pop("lastProviderEvent", None)
             self.emit(tid, "turn/started", turn={"id": turn_id})
         prompt = "Application instructions:\n" + "\n\n".join(v["value"] for v in context.values()) + "\n\nUser message:\n" + text
         item_id = client_id or str(uuid.uuid4())
@@ -333,12 +405,13 @@ class CopilotRuntime(CopilotProbe, ProviderRuntime):
             t["model"] = config["model"] or t.get("model")
         t["cwd"] = cwd
         for item in t['items']:
-            if item.get('id') == item_id:
+            if item.get('id') == item_id and item.get("delivery") != "retryable":
                 item['delivery'] = 'steered' if active else 'accepted'
         self.state.dirty = True
         return result
 
     async def close(self):
+        self.auth = {}
         if self.owner and self.process:
             await self.owner.refresh()
         if self.reader_task:

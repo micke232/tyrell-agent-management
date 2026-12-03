@@ -18,6 +18,7 @@ class ArchiveTests(unittest.IsolatedAsyncioTestCase):
         self.service.rpc = Rpc(self.service.command, self.service.state.event, self.service.on_request)
         await self.service.rpc.connect()
         self.service.state.connected = True
+        self.service.state.models = await self.service.pages("model/list", {})
         result = await self.service.rpc.call("thread/start", {"cwd": self.temp.name})
         self.tid = result["thread"]["id"]
         self.service.state.thread(self.tid)["managed"] = True

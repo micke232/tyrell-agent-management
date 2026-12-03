@@ -20,8 +20,8 @@ class ProviderRuntime:
             return
         async def delayed():
             while True:
-                self.diff_again.discard(tid)
                 await asyncio.sleep(1)
+                self.diff_again.discard(tid)
                 await self.collect_changes(tid)
                 if tid not in self.diff_again:
                     break
@@ -32,11 +32,16 @@ class ProviderRuntime:
 
     async def collect_changes(self, tid):
         t = self.state.thread(tid)
+        cwd = t.get("setupCwd") or t["cwd"]
         try:
-            records = await changes(t.get("setupCwd") or t["cwd"], "HEAD")
+            records = await changes(cwd, "HEAD")
+            if cwd != (t.get("setupCwd") or t["cwd"]):
+                return  # The workspace move already computed the destination diff.
             t.update(changedFiles=records, filesSource="git", filesBase=records.base,
                      filesError=("Showing the first 250 of %d changed files." % records.total) if records.truncated else None)
         except (OSError, ValueError, asyncio.TimeoutError):
+            if cwd != (t.get("setupCwd") or t["cwd"]):
+                return
             t["filesError"] = "Git diff unavailable or too large; reported file operations remain visible."
         self.state.dirty = True
 
