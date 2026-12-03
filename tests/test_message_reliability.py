@@ -3,7 +3,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tyrell.service import Service
 from tyrell.state import recover_messages_after_restart
@@ -79,8 +79,16 @@ class MessageReliabilityTests(unittest.IsolatedAsyncioTestCase):
             service.receive_message(thread, "work", "mcp-1")
             service.message_delivery(thread, "mcp-1", "queued")
             service.rpc = SimpleNamespace(call=AsyncMock(return_value={}))
+            service.state.data["settings"]["providerToolTimeout"] = 300
             service.tool_started[("t", "tool")] = 0
-            await service.check_codex_tools()
+            with patch("tyrell.service.time", wraps=time) as clock:
+                clock.monotonic.return_value = 300
+                await service.check_codex_tools()
+                self.assertEqual(thread["items"][0]["delivery"], "queued")
+                service.rpc.call.assert_not_awaited()
+
+                clock.monotonic.return_value = 301
+                await service.check_codex_tools()
             self.assertEqual(thread["items"][0]["delivery"], "retryable")
             self.assertIn("timed out", thread["items"][1]["text"])
             service.rpc.call.assert_awaited_once()
