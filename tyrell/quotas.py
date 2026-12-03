@@ -1,6 +1,7 @@
 """Provider-reported account quotas; never infer allowance from token usage."""
 from datetime import datetime
 import math
+import re
 import time
 
 
@@ -67,10 +68,13 @@ def copilot_quota(result):
 
 def quota_label(info, detail=False):
     quota = info.get('quota') or {}
-    rows = quota.get('rows') or []
+    rows = quota.get('rows') if isinstance(quota, dict) else None
+    rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get('label'), str)
+            and (row.get('unlimited') or number(row.get('remaining')))] if isinstance(rows, list) else []
     if not rows:
         return 'Quota unavailable'
-    stale = time.time() - quota.get('checkedAt', 0) > 180
+    checked_at = quota.get('checkedAt')
+    stale = not number(checked_at) or time.time() - checked_at > 180
     parts = []
     if not detail and any(not row.get('unlimited') for row in rows):
         rows = [row for row in rows if not row.get('unlimited')]
@@ -89,22 +93,42 @@ def quota_label(info, detail=False):
         if detail and row.get('overage'):
             label += ' · additional usage allowed'
         parts.append(label)
-    return ('Stale · ' if stale else '') + ' / '.join(parts)
+    return ('Stale · ' if stale else '') + ' / '.join(parts) if parts else 'Quota unavailable'
 
 
-def quota_badge(info):
-    """Lowest remaining allowance; detailed periods remain in Connections/F10."""
+def quota_badge(info, provider, *, compact=False, secondary=False):
+    """Prefer the shortest current Codex window or Copilot premium allowance."""
     quota = info.get('quota') or {}
-    rows = quota.get('rows') or []
+    if not isinstance(quota, dict) or not isinstance(quota.get('rows'), list):
+        return ''
     now = time.time()
-    if not rows or now - quota.get('checkedAt', 0) > 180:
+    checked_at = quota.get('checkedAt')
+    if not number(checked_at):
         return ''
-    limited = [row for row in rows if not row.get('unlimited')]
-    if not limited:
-        return '∞'
-    if any(number(row.get('reset')) and row['reset'] <= now for row in limited):
+    limited = [row for row in quota['rows'] if isinstance(row, dict)
+               and isinstance(row.get('label'), str) and row['label'].strip() and not row.get('unlimited')
+               and number(row.get('remaining'))]
+
+    def current(row):
+        return not number(row.get('reset')) or row['reset'] > now
+
+    def percent(row):
+        stale = now - checked_at > 180 or not current(row)
+        return ('~' if stale else '') + '%g%%' % row['remaining']
+
+    if provider == 'copilot':
+        return next((percent(row) for row in limited if row['label'] == 'premium'), '')
+    if provider != 'codex':
         return ''
-    values = [row.get('remaining') for row in limited]
-    if not all(number(value) for value in values):
-        return ''
-    return '%g%%' % min(values)
+
+    def duration(row):
+        match = re.search(r'(?:^| )(\d+(?:\.\d+)?)([mhd])$', row['label'])
+        return float(match[1]) * {'m': 1, 'h': 60, 'd': 1440}[match[2]] if match else math.inf
+
+    windows = sorted((row for row in limited if current(row)), key=duration)
+    if not windows:
+        windows = sorted(limited, key=duration)[:1]
+    if compact:
+        return percent(windows[0]) if windows else ''
+    return ' / '.join('%s %s' % (row['label'].split()[-1], percent(row))
+                      for row in windows[:2 if secondary else 1])

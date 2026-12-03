@@ -242,17 +242,26 @@ def connection_badges(data, available, demo=False):
         if demo:
             label, tone = "Demo", "muted"
         healthy = info.get("runtimeHealthy", state == "connected")
+        quota = ()
         if not demo and not healthy and (state == "connected" or info.get("authenticated")):
             label, tone = "Runtime offline", "warning"
         elif state == "connected" and not demo:
-            label = quota_badge(info)
-        result.append((name, label, tone, "●" if healthy and state == "connected" and not demo else "○"))
-    if sum(len(name) + len(label) + 5 for name, label, _, _ in result) > available:
-        short = {"Connected": "Online", "Connecting": "Wait", "Not installed": "Missing", "Unavailable": "Limited", "Switch account": "Account"}
-        result = [(name, short.get(label, label), tone, dot) for name, label, tone, dot in result]
-    if sum(len(name) + len(label) + 5 for name, label, _, _ in result) > available:
-        return [(dot + " " + name, tone) for name, _, tone, dot in result]
-    return [(dot + " " + name + (" " + label if label else ""), tone) for name, label, tone, dot in result]
+            primary = quota_badge(info, key)
+            if primary:
+                quota = (quota_badge(info, key, secondary=True), primary, quota_badge(info, key, compact=True))
+            label = ""
+        result.append((name, label, tone, "●" if healthy and state == "connected" and not demo else "○", quota))
+
+    for level in range(4):
+        badges = []
+        for name, label, tone, dot, quota in result:
+            if level == 3 and name == "OpenCode" and dot == "○":
+                continue
+            suffix = quota[min(level, 2)] if quota else (label if level < 2 else "")
+            badges.append((dot + " " + name + (" " + suffix if suffix else ""), tone))
+        if sum(len(text) + 2 for text, _ in badges) <= available:
+            return badges
+    return []
 
 
 def connections_text(data, demo=False):
