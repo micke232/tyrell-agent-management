@@ -44,6 +44,18 @@ class DeliveryTests(unittest.TestCase):
         ui.update()
         self.assertEqual(ui.display_items(ui.current())[0]["delivery"], "steered")
 
+    def test_duplicate_receipt_keeps_chat_open_without_files_or_cwd(self):
+        for field in ("delivery", "deliveryState"):
+            with self.subTest(field=field):
+                ui = self.ui()
+                ui.submit("send", threadId="t", text="Already sent")
+                action, params = ui.commands.get_nowait()
+                ui.updates.put(("done", (action, {"duplicate": True, field: "received"}, params)))
+                ui.update()
+                self.assertEqual(ui.view, "chat")
+                self.assertNotIn("thread:t", ui.files.locations)
+                self.assertEqual(ui.display_items(ui.current())[0]["delivery"], "received")
+
     def test_repeated_identical_messages_are_matched_by_id_and_failure_is_visible(self):
         ui = self.ui()
         ui.submit("send", threadId="t", text="same text")

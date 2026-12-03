@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 from tyrell.agent_setup import effective_config
 from tyrell.local_http import HTTPError
@@ -17,6 +17,9 @@ class OpenCodeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.s=Service(self.temp.name,['fixture'])
         self.r=self.s.opencode
+        health = patch.object(type(self.r), "healthy", new_callable=PropertyMock, return_value=True)
+        health.start()
+        self.addCleanup(health.stop)
         self.r.ensure=AsyncMock()
         self.r.call=AsyncMock(return_value={})
         self.r.status={'connected':True,'status':'connected','name':'OpenCode','models':[{'id':'local/shared','name':'Local / Shared'}]}

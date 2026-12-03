@@ -111,16 +111,57 @@ class CopilotProbe:
         if self.owner:
             await self.owner.cleanup(process.pid)
         await stop_group(process)
-        await process.communicate()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(process.communicate(), 3)
 
 
 class CopilotConnection:
     def __init__(self):
         self.status = {"name": "Copilot", "status": "connecting", "connected": False, "models": []}
+        self.wake = asyncio.Event()
 
     def update(self, state, **details):
         self.status = {"name": "Copilot", "status": state, "connected": state == "connected",
                        "models": [], "checkedAt": time.time(), **details}
+
+    async def run_runtime(self, stop, runtime):
+        """Check the same transport used for prompts, without a second child."""
+        from .rpc import RpcError
+        failures = 0
+        quota, quota_due = {}, 0
+        while not stop.is_set():
+            if self.wake.is_set():
+                self.wake.clear()
+                failures = 0
+            if failures < 3 or runtime.healthy:
+                try:
+                    await runtime.ensure()
+                    await runtime.call("ping", {}, timeout=5)
+                    result = await runtime.call("models.list", {}, timeout=10)
+                    models = [{"id": model["id"], "name": model.get("name") or model["id"]}
+                              for model in result.get("models", [])
+                              if isinstance(model, dict) and isinstance(model.get("id"), str)]
+                    if time.monotonic() >= quota_due:
+                        try:
+                            quota = copilot_quota(await runtime.call("account.getQuota", {}, timeout=5))
+                        except (RpcError, ValueError, TypeError):
+                            pass
+                        quota_due = time.monotonic() + 60
+                    self.update("connected" if models else "unavailable", models=models,
+                                authenticated=True, quota=quota, **runtime.auth)
+                    failures = 0
+                except (OSError, ValueError, RpcError) as error:
+                    if not runtime.auth:
+                        self.update("signin" if "Sign in" in str(error) else "offline")
+                    else:
+                        self.update("offline", authenticated=True)
+                    await runtime.reset()
+                    quota, quota_due = {}, 0
+                    failures += 1
+            try:
+                await asyncio.wait_for(self.wake.wait(), 10)
+            except asyncio.TimeoutError:
+                pass
 
     async def run(self, stop, directory, expected_host=lambda: None, owner=None):
         while not stop.is_set():
@@ -195,13 +236,17 @@ def connection_badges(data, available, demo=False):
     values = providers(data)
     result = []
     for key, name in (("codex", "Codex"), ("copilot", "Copilot"), ("opencode", "OpenCode")):
-        state = values.get(key, {}).get("status", "offline")
+        info = values.get(key, {})
+        state = info.get("status", "offline")
         label, tone = LABELS.get(state, LABELS["offline"])
         if demo:
             label, tone = "Demo", "muted"
-        if state == "connected" and not demo:
-            label = quota_badge(values.get(key, {}))
-        result.append((name, label, tone, "●" if state == "connected" and not demo else "○"))
+        healthy = info.get("runtimeHealthy", state == "connected")
+        if not demo and not healthy and (state == "connected" or info.get("authenticated")):
+            label, tone = "Runtime offline", "warning"
+        elif state == "connected" and not demo:
+            label = quota_badge(info)
+        result.append((name, label, tone, "●" if healthy and state == "connected" and not demo else "○"))
     if sum(len(name) + len(label) + 5 for name, label, _, _ in result) > available:
         short = {"Connected": "Online", "Connecting": "Wait", "Not installed": "Missing", "Unavailable": "Limited", "Switch account": "Account"}
         result = [(name, short.get(label, label), tone, dot) for name, label, tone, dot in result]
@@ -217,6 +262,10 @@ def connections_text(data, demo=False):
         state = info.get("status", "offline")
         label = "Demo" if demo else LABELS.get(state, LABELS["offline"])[0]
         lines.extend([name + " · " + label + (" · " + quota_label(info, detail=True) if state == "connected" and not demo else "")])
+        if "runtimeHealthy" in info and not demo:
+            lines.append("Agent runtime: " + ("Healthy" if info["runtimeHealthy"] else "Offline"))
+            if info.get("authenticated"):
+                lines.append("Authentication: signed in")
         models = info.get("models", [])
         if state == "connected" and not demo:
             lines.append("Reported models (%d):" % len(models))

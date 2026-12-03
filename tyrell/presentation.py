@@ -193,6 +193,7 @@ def timeline(items, width, view, wrap, crop):
             title = ("TYRELL · Message status" if str(item.get("id", "")).startswith("message-status-")
                      else "TYRELL · Model updated" if str(item.get("id", "")).startswith("model-change-")
                      else "TYRELL · Update" if str(item.get("id", "")).startswith("update-result-")
+                     else "TYRELL · Workspace" if str(item.get("id", "")).startswith("workspace-move-")
                      else "TYRELL · Reply" if str(item.get("id", "")).startswith("local-reply-")
                      else "TYRELL · Turn ended after plan")
         inset = 3 if tone == "user" and width >= 40 else 0

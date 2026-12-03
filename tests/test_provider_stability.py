@@ -72,6 +72,14 @@ class ProviderStabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runtime.call.await_count, 1)
             self.assertEqual(runtime.call.await_args.args[0], 'session.abort')
             self.assertEqual(t['lastTurnStatus'], 'interrupted')
+            self.assertFalse(runtime.tools)
+
+            # A later turn must not inherit the previous turn's expired tool.
+            t.update(status={'type':'active'}, turnId='next-turn', startedAt=time.time(),
+                     lastProviderEvent=time.time())
+            await runtime.check_health()
+            self.assertEqual(runtime.call.await_count, 1)
+            self.assertEqual(t['status']['type'], 'active')
 
     async def test_slow_transport_send_is_bounded_and_cancel_is_bounded(self):
         import asyncio

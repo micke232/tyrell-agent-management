@@ -31,11 +31,11 @@ def atomic_json(path, value):
             os.unlink(temporary)
 
 
-def rpc(root, action="snapshot"):
+def rpc(root, action="snapshot", *, timeout=10, **params):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(10)
+        client.settimeout(timeout)
         client.connect(str(root / "service.sock"))
-        client.sendall((json.dumps({"action": action, "full": True}) + "\n").encode())
+        client.sendall((json.dumps({"action": action, "full": True, **params}) + "\n").encode())
         response = json.loads(client.makefile("rb").readline())
     if "error" in response:
         raise RuntimeError(response["error"])
@@ -71,6 +71,7 @@ class Update:
         self.backup_ready = False
         self.service_stopped = False
         self.previous_pid = None
+        self.live_turns = False
 
     def phase(self, status, phase):
         try:
@@ -241,6 +242,48 @@ asyncio.run(main())
         self.phase("rolledBack", "Previous installation and state restored")
         return True
 
+    def verify_provider_turns(self):
+        self.phase("running", "Verifying live Codex and Copilot smoke turns")
+        for provider in ("codex", "copilot"):
+            initial = rpc(self.root)["providers"].get(provider, {})
+            if not initial.get("runtimeHealthy") or not initial.get("runtimePid"):
+                raise RuntimeError(provider + " runtime is not ready for a live smoke turn")
+            tid = rpc(self.root, "create_agent", provider=provider,
+                      name="Tyrell smoke " + provider)["threadId"]
+            token = "TYRELL_SMOKE_OK"
+            deadline = time.monotonic() + 85
+            try:
+                rpc(self.root, "send", timeout=60, threadId=tid, clientId="incident-smoke-" + tid,
+                    text="Reply with exactly " + token + ". Do not use any tools or change files.")
+                while time.monotonic() < deadline:
+                    snapshot = rpc(self.root, threadId=tid)
+                    thread = snapshot["threads"][tid]
+                    if thread.get("status", {}).get("type") == "systemError":
+                        raise RuntimeError(provider + " reported a smoke turn error")
+                    if thread.get("lastTurnStatus") == "completed":
+                        if not any(item.get("type") == "agentMessage" and token in item.get("text", "")
+                                   for item in thread.get("items", [])):
+                            raise RuntimeError(provider + " smoke turn completed without a matching reply")
+                        if snapshot["providers"][provider].get("runtimePid") != initial["runtimePid"]:
+                            raise RuntimeError(provider + " replaced its runtime during the smoke turn")
+                        print(provider + " live smoke verified", flush=True)
+                        break
+                    time.sleep(1)
+                else:
+                    raise TimeoutError(provider + " live smoke turn did not finish")
+            finally:
+                thread = rpc(self.root, threadId=tid)["threads"].get(tid, {})
+                if thread.get("status", {}).get("type") == "active":
+                    rpc(self.root, "interrupt", threadId=tid)
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        thread = rpc(self.root, threadId=tid)["threads"].get(tid, {})
+                        if thread.get("status", {}).get("type") != "active":
+                            break
+                        time.sleep(1)
+                if thread.get("status", {}).get("type") != "active":
+                    rpc(self.root, "archive", threadId=tid)
+
     def run(self):
         try:
             self.validate()
@@ -259,6 +302,8 @@ asyncio.run(main())
             self.start()
             self.verify_live()
             self.verify_handoff()
+            if self.live_turns:
+                self.verify_provider_turns()
             self.phase("verified", "Installation, restart and verification completed")
             print("Installation, restart, providers, state and smoke tests verified.", flush=True)
             shutil.rmtree(self.backup)
@@ -292,11 +337,13 @@ if __name__ == "__main__":
     parser=argparse.ArgumentParser(); parser.add_argument("wheel",nargs="?"); parser.add_argument("--check",action="store_true"); parser.add_argument("--self-test-rollback",action="store_true")
     parser.add_argument("--report-thread")
     parser.add_argument("--remove-wheel", action="store_true")
+    parser.add_argument("--live-turns", action="store_true")
     args=parser.parse_args()
     if args.self_test_rollback: rollback_self_test(); print("rollback self-test passed"); raise SystemExit()
     root=Path.home()/".codex-dashboard"; runtime=Path.home()/".local/share/tyrell/recovery-runtime"; launcher=Path.home()/".local/bin/tyrell"
     update=Update(args.wheel,root,runtime,launcher)
     update.report_thread = args.report_thread
+    update.live_turns = args.live_turns
     if args.check: update.validate(); print("update prerequisites verified"); raise SystemExit()
     lock_fd = os.open(root / "update.lock", os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(lock_fd, "rb") as lock:

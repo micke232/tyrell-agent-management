@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .rpc import Rpc, RpcError
+from .rpc import ProviderUnavailableBeforeSend, Rpc, RpcError
 from .message_intent import quick_reply, CURRENT_MESSAGE
 from .owned_processes import OwnedProcesses
 from .workspace_move import WorkspaceMoves, intent as workspace_intent
@@ -70,6 +70,7 @@ class Service(WorkspaceMoves):
             lambda: self.state.data["settings"].get("copilotHost"), self.on_request)
         self.copilot_runtime.owner = self.owned_processes
         self.opencode = OpenCodeRuntime(self.state, self.directory, self.on_request)
+        self.opencode.owner = self.owned_processes
         self.process_inventory = {}
         self.installation = {}
         self.codex_quota = {}
@@ -78,6 +79,7 @@ class Service(WorkspaceMoves):
         self.skills_requested = None
         self.skill_locks = {}
         self.background_errors = {}
+        self.codex_wake = asyncio.Event()
         self.tool_started = {}
         self.workspace_git = {}
         self.workspace_requested = None
@@ -197,11 +199,26 @@ class Service(WorkspaceMoves):
 
     async def drain_catalog_queue(self):
         for tid, thread in list(self.state.data["threads"].items()):
-            if not self.owns_thread(tid) or not self.catalog_ready(thread):
+            if not self.owns_thread(tid) or tid in self.state.data["hidden"]:
                 continue
+            continuation = thread.get("planContinuation")
+            if continuation and self.catalog_ready(thread) and thread.get("status", {}).get("type") == "idle":
+                thread.pop("planContinuation", None)
+                self.state.save()
+                try:
+                    await self.dispatch({"action": "send", "threadId": tid,
+                        "text": "Continue with the implementation already requested in the preceding message. Follow the saved plan and begin the work.",
+                        "clientId": continuation})
+                except (ValueError, RpcError, OSError):
+                    pass  # The send path retains a visible retry receipt.
             item = next((item for item in thread.get("items", [])
                          if item.get("delivery") == "waitingCatalog"), None)
             if item is None:
+                continue
+            if time.time() >= item.get("receivedAt", 0) + 120:
+                self.message_failure(thread, item["clientId"], "Provider was unavailable for two minutes. Retry when the runtime is healthy.")
+                continue
+            if not self.catalog_ready(thread):
                 continue
             try:
                 await self.dispatch({"action": "send", "threadId": tid, "text": item["text"],
@@ -221,15 +238,23 @@ class Service(WorkspaceMoves):
                 self.state.requests.pop(key, None)
 
     def providers(self):
+        codex_healthy = self.state.connected and bool(getattr(self.rpc, "healthy", False))
+        copilot_healthy = self.copilot_runtime.healthy
+        opencode_healthy = self.opencode.healthy
         return {
-            "codex": {"name": "Codex", "connected": self.state.connected,
-                      "status": "connected" if self.state.connected else "connecting",
+            "codex": {"name": "Codex", "connected": codex_healthy, "runtimeHealthy": codex_healthy,
+                      "runtimePid": self.rpc.process.pid if codex_healthy else None,
+                      "status": "connected" if codex_healthy else "connecting",
                       "quota": self.codex_quota if self.state.connected else {},
                       "sessionStorage": "private" if self.using_private else "migrationPending" if self.private_codex else "custom",
                       "models": [{"id": m["model"], "name": m.get("displayName") or m["model"]}
                                  for m in self.state.models] if self.state.connected else []},
-            "opencode": self.opencode.status,
-            "copilot": {**self.copilot.status, "expectedHost": self.state.data["settings"].get("copilotHost"),
+            "opencode": {**self.opencode.status, "runtimeHealthy": opencode_healthy,
+                         "connected": self.opencode.status["connected"] and opencode_healthy},
+            "copilot": {**self.copilot.status, "runtimeHealthy": copilot_healthy,
+                        "runtimePid": self.copilot_runtime.process.pid if copilot_healthy else None,
+                        "connected": self.copilot.status["connected"] and copilot_healthy,
+                        "expectedHost": self.state.data["settings"].get("copilotHost"),
                         "repositoryVerification": self.state.data["settings"].get("repositoryVerification")},
         }
 
@@ -438,7 +463,12 @@ class Service(WorkspaceMoves):
             await shared.close()
 
     async def connection_loop(self):
+        failures = 0
         while not self.stop.is_set():
+            if failures >= 3:
+                await self.codex_wake.wait()
+                failures = 0
+            self.codex_wake.clear()
             if self.private_codex:
                 self.codex_env, self.codex_home = codex_environment(self.directory)
             self.rpc = Rpc(self.command, self.codex_event, self.on_request, env=self.codex_env, owner=self.owned_processes)
@@ -467,9 +497,12 @@ class Service(WorkspaceMoves):
                 self.state.connected = True
                 self.state.error = None
                 await self.recover_workspaces()
-                while not self.rpc.reader_task.done() and not self.stop.is_set():
+                while self.rpc.healthy and not self.stop.is_set():
                     await asyncio.sleep(5)
+                    if not self.rpc.healthy:
+                        break
                     await self.refresh()
+                    failures = 0
                     if time.monotonic() >= catalog_due:
                         self.state.models = await self.pages("model/list", {})
                         self.reconcile_catalogs("codex")
@@ -480,11 +513,13 @@ class Service(WorkspaceMoves):
                             for t in self.state.data["threads"].values()):
                         break
                 if self.rpc.reader_task.done():
-                    self.rpc.reader_task.result()
-                    raise RpcError("Codex server disconnected. " + self.rpc.stderr[-500:])
+                    if not self.rpc.reader_task.cancelled():
+                        self.rpc.reader_task.result()
+                    raise RpcError("Codex server disconnected")
             except (OSError, ValueError, RpcError, asyncio.TimeoutError) as error:
                 self.state.error = str(error)
             finally:
+                failures += 1
                 self.state.connected = False
                 self.codex_quota = {}
                 self.quota_due = 0
@@ -588,6 +623,7 @@ class Service(WorkspaceMoves):
         while not self.stop.is_set():
             await self.owned_processes.refresh()
             await self.copilot_runtime.check_health()
+            await self.opencode.check_health()
             self.reconcile_catalogs()
             await self.check_first_provider_event()
             await self.check_codex_tools()
@@ -623,16 +659,20 @@ class Service(WorkspaceMoves):
                 continue
             turn_id = watch["turnId"]
             if thread.get("lastCompletedTurnId") == turn_id:
+                if thread.get("lastTurnStatus") != "completed":
+                    for client_id in watch["clientIds"]:
+                        self.message_failure(thread, client_id, "Codex reported the turn ended during recovery. Review before retrying.")
                 thread.pop("firstProviderWatch", None)
                 self.state.dirty = True
                 continue
-            if (thread.get("providerActivityAt") or 0) >= watch["startedAt"]:
-                continue
-            if now < watch["deadline"]:
+            activity = thread.get("providerActivityAt") or 0
+            deadline = max(watch["deadline"], activity + 600 if activity >= watch["startedAt"] else 0)
+            if now < deadline or any(req.get("params", {}).get("threadId") == tid
+                                     for req in self.state.requests.values()):
                 continue
             if not watch.get("reported"):
                 watch["reported"] = True
-                reason = "Codex sent no activity after accepting this turn. Check the thread before retrying."
+                reason = "Codex stopped reporting activity. Check the thread before retrying."
                 for client_id in watch["clientIds"]:
                     self.message_failure(thread, client_id, reason)
                 thread["activity"] = "No provider activity; checking whether the turn can be stopped"
@@ -707,7 +747,7 @@ class Service(WorkspaceMoves):
                 raise ValueError("Wait until Copilot agents are ready before changing GitHub host")
             value = req.get("host", "")
             host = None if value is None or value.strip().lower() in ("", "auto") else normalize_host(value.strip())
-            await self.copilot_runtime.close()
+            await self.copilot_runtime.reset()
             self.state.data["settings"]["copilotHost"] = host
             self.copilot.update("connecting")
             self.state.save()
@@ -752,7 +792,8 @@ class Service(WorkspaceMoves):
                             thread["items"] = [*thread.get("items", []), {
                                 "id": "update-result-" + job["id"], "type": "appNotice",
                                 "text": "Tyrell-uppdatering · " + job["phase"]}]
-            return {**snapshot, "skills": skill_info.get("items", []), "skillsStatus": skill_info.get("error") or ("Ready" if "checkedAt" in skill_info else "Loading skills from provider…"), "skillsProvider": skill_key[0] if skill_key else None, "skillsCwd": skill_key[1] if skill_key else None, "apiVersion": 9, "appVersion": __version__, "installation": self.installation, "workspaceGit": self.workspace_git, "filesBrowser": self.files_browser if req.get("view") == "files" else None, "pid": os.getpid(), "providers": self.providers(), "processInventory": self.process_inventory, "backgroundJobs": jobs,
+            providers = self.providers()
+            return {**snapshot, "connected": providers["codex"]["connected"], "skills": skill_info.get("items", []), "skillsStatus": skill_info.get("error") or ("Ready" if "checkedAt" in skill_info else "Loading skills from provider…"), "skillsProvider": skill_key[0] if skill_key else None, "skillsCwd": skill_key[1] if skill_key else None, "apiVersion": 9, "appVersion": __version__, "installation": self.installation, "workspaceGit": self.workspace_git, "filesBrowser": self.files_browser if req.get("view") == "files" else None, "pid": os.getpid(), "providers": providers, "processInventory": self.process_inventory, "backgroundJobs": jobs,
                     "preventingSleep": bool(self.caffeine and self.caffeine.returncode is None), "sleepError": self.sleep_error, "backgroundErrors": dict(self.background_errors)}
         if action == "files_open":
             root = Path(req["path"]).expanduser().resolve(strict=True)
@@ -943,7 +984,7 @@ class Service(WorkspaceMoves):
             receipt, duplicate = self.receive_message(t, req['text'], client_id,
                 t.get('status', {}).get('type') == 'active')
             if duplicate and not (resume_catalog and receipt.get("delivery") == "waitingCatalog"):
-                return {'clientId': client_id, 'delivery': receipt.get('delivery'),
+                return {'clientId': client_id, 'deliveryState': receipt.get('delivery'),
                         'duplicate': True, 'startedTurn': False}
             reply = quick_reply(req['text'], {**t, 'backgroundJobs': background_jobs(self.directory)})
             if reply is not None:
@@ -953,6 +994,7 @@ class Service(WorkspaceMoves):
                     {'id': 'local-reply-' + client_id, 'type': 'appNotice', 'text': reply, 'local': True})
                 self.state.save()
                 return {'reply': reply, 'clientId': client_id, 'delivery': 'answered', 'startedTurn': False}
+            t.pop("planContinuation", None)
             move = workspace_intent(req["text"])
             if move:
                 try:
@@ -964,6 +1006,10 @@ class Service(WorkspaceMoves):
                 return {**result, "clientId": client_id, "deliveryState": "answered"}
             if not self.catalog_ready(t):
                 receipt.update(delivery="waitingCatalog", intervention=req.get("intervention", False))
+                if t.get("provider") == "copilot":
+                    self.copilot.wake.set()
+                elif t.get("provider", "codex") == "codex":
+                    self.codex_wake.set()
                 self.state.save()
                 return {"clientId": client_id, "deliveryState": "waitingCatalog", "startedTurn": False}
             if resume_catalog:
@@ -1173,6 +1219,15 @@ class Service(WorkspaceMoves):
                 t = self.state.thread(req["threadId"])
                 try:
                     result = await self.send_message(req["threadId"], req["text"], req["clientId"], req.get("intervention", False))
+                except ProviderUnavailableBeforeSend as error:
+                    if not resume_catalog:
+                        receipt["intervention"] = req.get("intervention", False)
+                        self.message_delivery(t, req["clientId"], "waitingCatalog")
+                        if t.get("provider") == "copilot":
+                            self.copilot.wake.set()
+                        return {"clientId": req["clientId"], "deliveryState": "waitingCatalog", "startedTurn": False}
+                    self.message_failure(t, req["clientId"], str(error))
+                    raise
                 except ValueError as error:
                     self.message_failure(t, req["clientId"], str(error))
                     raise
@@ -1206,6 +1261,9 @@ class Service(WorkspaceMoves):
             raise ValueError("This chat is archived. Use /restore before messaging the agent.")
         if not text.strip():
             raise ValueError("Message is empty")
+        if not self.is_external(tid) and isinstance(self.rpc, Rpc) and not self.rpc.healthy:
+            self.codex_wake.set()
+            raise ProviderUnavailableBeforeSend("Codex runtime is unavailable; prompt has not been sent")
         if tid not in self.subscribed:
             self.observed.discard(tid)
             await self.subscribe(tid)
@@ -1276,7 +1334,14 @@ class Service(WorkspaceMoves):
                 "Do not copy uncommitted code changes from the normal checkout. Read applicable AGENTS.md and AGENTS.override.md. "
                 "Imported guidance is relative to " + json.dumps(project_root(t)) + "; read its instruction files read-only if absent from the worktree. "
                 "Never transfer, merge or push work automatically. Report the worktree path and actual branch or commit at completion. "
-                "Keep work uncommitted unless explicitly authorized to commit, including a Prepare local branch request."}
+                "Keep work uncommitted unless explicitly authorized to commit, including a Prepare local branch request. "
+                "To honor an explicit workspace or repository switch, Tyrell must verify and bind the destination. "
+                "Continue modifying only this workspace until Tyrell confirms the switch."}
+        if t.get("workspaceRevision") and t.get("setupCwd"):
+            params["additionalContext"]["dashboard-workspace"] = {"kind": "application", "value":
+                "Tyrell verified and applied an explicit workspace switch. The current authorized workspace is "
+                + json.dumps(t["setupCwd"]) + ". This supersedes previous workspace locations. "
+                "Keep file changes inside this workspace. Prior work remains at its original location unless explicitly transferred."}
         if t.get("handoffContext"):
             params["additionalContext"]["dashboard-handoff"] = {"kind": "application", "value": t["handoffContext"]}
         if intervention:
@@ -1340,7 +1405,10 @@ class Service(WorkspaceMoves):
             t["lastRequestedAccess"] = {"files": config["fileAccess"], "approvals": config["approvalMode"], "network": config["networkAccess"]}
             # Notifications can arrive before the response. Never overwrite a completed turn.
             turn = result.get("turn", {})
-            if turn.get("status") == "inProgress" and t.get("lastCompletedTurnId") != turn["id"]:
+            if client_id and turn.get("id") and t.get("lastCompletedTurnId") == turn["id"]:
+                if t.get("lastTurnStatus") != "completed" or (t.get("lastProviderReplyAt") or 0) < started_at:
+                    self.message_failure(t, client_id, "Codex ended the turn before confirming a reply. Review before retrying.")
+            elif turn.get("status") == "inProgress":
                 t["firstProviderWatch"] = {"turnId": turn["id"], "startedAt": started_at,
                     "deadline": started_at + 60, "clientIds": [client_id] if client_id else [],
                     "answered": (t.get("lastProviderReplyAt") or 0) >= started_at}
@@ -1364,16 +1432,18 @@ class Service(WorkspaceMoves):
                     response = {"error": str(error)}
                 writer.write((json.dumps(response, ensure_ascii=False) + "\n").encode())
                 await writer.drain()
-        except (ConnectionError, ValueError):
+        except (OSError, ValueError):
             pass
         finally:
             writer.close()
-            with contextlib.suppress(ConnectionError):
+            with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
     async def supervise(self, name, factory, once=False):
         """Restart infrastructure loops, never replay user commands or agent turns."""
+        failures = 0
         while not self.stop.is_set():
+            started = time.monotonic()
             try:
                 await factory()
                 if once or self.stop.is_set():
@@ -1383,12 +1453,15 @@ class Service(WorkspaceMoves):
                 raise
             except Exception as error:
                 # Exception messages can contain provider credentials; expose only the type.
-                message = type(error).__name__ + "; retrying automatically"
+                failures = 1 if time.monotonic() - started > 60 else failures + 1
+                message = type(error).__name__ + ("; retrying automatically" if failures < 3 else "; restart limit reached")
                 self.background_errors[name] = message
                 print(name + ": " + message, file=sys.stderr, flush=True)
                 if name == "Codex connection":
                     self.state.connected = False
                     self.state.error = "Codex connection stopped; retrying automatically"
+                if failures >= 3:
+                    return
             try:
                 await asyncio.wait_for(self.stop.wait(), 3)
             except asyncio.TimeoutError:
@@ -1407,10 +1480,13 @@ class Service(WorkspaceMoves):
         if socket_path.exists():
             socket_path.unlink()
         for t in self.state.data["threads"].values():
-            recover_messages_after_restart(t)
+            if recover_messages_after_restart(t):
+                self.state.dirty = True
             if t.get("handoffPreparing"):
                 t.update(handoffPreparing=False, status={"type": "idle"}, activity="Handoff preparation was interrupted; inspect the workspace before continuing")
             if t.get("provider") in ("copilot", "opencode") and t.get("status", {}).get("type") == "active":
+                retain_latest_message(t, "Service restarted before the provider confirmed completion.",
+                                      "restart-turn-" + str(t.get("turnId") or t["id"]))
                 self.state.event("turn/completed", {"threadId": t["id"], "turn": {"id": t.get("turnId") or str(uuid.uuid4()), "status": "interrupted"}})
                 t["activity"] = "Service restarted; send a message to resume"
         for task in self.state.data["tasks"]:
@@ -1433,8 +1509,7 @@ class Service(WorkspaceMoves):
             "Workspace": self.monitor_workspace,
             "Files": self.monitor_files,
             "OpenCode connection": lambda: self.opencode.run(self.stop),
-            "Copilot connection": lambda: self.copilot.run(self.stop, self.directory,
-                lambda: self.state.data["settings"].get("copilotHost"), self.owned_processes),
+            "Copilot connection": lambda: self.copilot.run_runtime(self.stop, self.copilot_runtime),
         }
         jobs = [asyncio.create_task(self.supervise("CLI detection", self.check_installation, once=True))]
         jobs.extend(asyncio.create_task(self.supervise(name, factory)) for name, factory in loops.items())

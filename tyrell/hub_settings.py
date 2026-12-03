@@ -1,17 +1,15 @@
 """Application settings and read-only dependency checks, independent of agents."""
-import asyncio
 import platform
 import shlex
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 from .quotas import quota_label
 from . import __version__
 from .opencode_runtime import opencode_executable
 from .terminal_setup import terminal_info
-from .connections import CopilotProbe, copilot_executable, providers, LABELS
+from .connections import copilot_executable, providers, LABELS
 
 
 def command_info(argv):
@@ -41,18 +39,8 @@ def local_report(codex='codex'):
             elif key == 'opencode':
                 info['compatible'] = code == 0 and '--pure' in help_text and str(info['version']).startswith('1.')
             else:
-                async def protocol():
-                    probe = CopilotProbe()
-                    try:
-                        await probe.start(executable, str(Path.home()))
-                        return (await probe.call('ping', timeout=8)).get('protocolVersion')
-                    finally:
-                        await probe.close()
-                try:
-                    info['protocolVersion'] = asyncio.run(protocol())
-                    info['compatible'] = info['protocolVersion'] == 3
-                except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError):
-                    info['compatible'] = False
+                # The service runtime checks the actual protocol during its handshake.
+                info['compatible'] = code == 0 and '--headless' in help_text and '--stdio' in help_text
         report['providers'][key] = info
     return report
 

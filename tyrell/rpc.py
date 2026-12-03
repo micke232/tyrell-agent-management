@@ -11,6 +11,10 @@ class RpcError(RuntimeError):
     pass
 
 
+class ProviderUnavailableBeforeSend(RpcError):
+    """The prompt has not been submitted to the provider."""
+
+
 class Rpc:
     def __init__(self, command, on_event, on_request, env=None, owner=None):
         self.owner = owner
@@ -25,6 +29,13 @@ class Rpc:
         self.stderr_task = None
         self.stderr = ""
         self.websocket = None
+        self.closing = asyncio.Lock()
+        self.transport_failed = False
+
+    @property
+    def healthy(self):
+        return bool(not self.transport_failed and self.process and self.process.returncode is None
+                    and self.reader_task and not self.reader_task.done())
 
     async def connect(self):
         self.process = await asyncio.create_subprocess_exec(
@@ -53,11 +64,15 @@ class Rpc:
     async def send(self, value):
         if not self.process or self.process.returncode is not None:
             raise RpcError("Codex connection is closed")
-        if self.websocket:
-            await self.websocket.send(json.dumps(value))
-        else:
-            self.process.stdin.write((json.dumps(value) + "\n").encode())
-            await self.process.stdin.drain()
+        try:
+            if self.websocket:
+                await self.websocket.send(json.dumps(value))
+            else:
+                self.process.stdin.write((json.dumps(value) + "\n").encode())
+                await self.process.stdin.drain()
+        except OSError as error:
+            self.transport_failed = True
+            raise RpcError("Codex transport closed; delivery may be incomplete") from error
 
     async def call(self, method, params, timeout=45):
         self.sequence += 1
@@ -114,9 +129,14 @@ class Rpc:
                     f.set_exception(RpcError("Codex server disconnected. " + self.stderr[-500:]))
 
     async def close(self):
-        if self.process and self.owner:
-            await self.owner.cleanup(self.process.pid)
-        await stop_group(self.process)
-        for task in (self.reader_task, self.stderr_task):
-            if task and not task.done():
-                task.cancel()
+        async with self.closing:
+            self.transport_failed = True
+            if self.process and self.owner:
+                await self.owner.cleanup(self.process.pid)
+            await stop_group(self.process)
+            self.process = None
+            tasks = [task for task in (self.reader_task, self.stderr_task) if task]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

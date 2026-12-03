@@ -3,7 +3,7 @@ import os
 import time
 from pathlib import Path
 
-from .progress import message_plan, parse_estimate, plan_only_stop
+from .progress import message_plan, parse_estimate, plan_continuation, plan_only_stop
 from .files_view import record_changes
 
 
@@ -269,6 +269,8 @@ class State:
                      planExplanation=None, planSource=None, estimate=None)
         elif method == "turn/completed":
             turn = p["turn"]
+            if t.get("lastCompletedTurnId") == turn["id"]:
+                return
             t.update(turnId=None, endedAt=turn.get("completedAt") or time.time(),
                      durationMs=turn.get("durationMs"), lastTurnStatus=turn["status"],
                      lastCompletedTurnId=turn["id"],
@@ -276,6 +278,9 @@ class State:
                      activity=turn["status"])
             if turn.get("error"):
                 t["activity"] = turn["error"].get("message", "Turn failed")
+            continuation = plan_continuation(t, t.get("items", []))
+            if continuation:
+                t["planContinuation"] = continuation
             t['planOutcome'] = turn['status']
             for step in t.get('plan', []):
                 if step.get('status') in ('inProgress', 'in_progress'):

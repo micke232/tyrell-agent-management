@@ -23,10 +23,10 @@ def intent(text):
             return {'mode': 'local'}
         if is_worktree_instruction(value):
             return {'mode': 'worktree'}
-        match = re.fullmatch(r'(?:byt till|flytta till|switch to|move to) (?:repo(?:sitory)?|projekt(?:et)?)\s+(.+)', value, re.I)
-        if match:
-            return {'mode': 'repo', 'path': match[1].strip('"\'')}
-    match = re.fullmatch(r'(?:byt till|switch to) (?:repo(?:sitory)?|projekt(?:et)?)\s+(.+)', value, re.I)
+    match = re.fullmatch(r'(?:byt till|flytta till|switch to|move to)'
+                         r'\s+(?:repo(?:sitory)?|projekt(?:et)?|workspace|arbetsytan)\s+(.+)', value, re.I)
+    if not match:
+        match = re.fullmatch(r'(?:byt arbetsyta till|switch workspace to)\s+(["\']?[/~].+)', value, re.I)
     return {'mode': 'repo', 'path': match[1].strip('"\'')} if match else None
 
 
@@ -155,9 +155,8 @@ class WorkspaceMoves:
                     if not req.get('clientId') or not any(item.get('clientId') == req['clientId'] for item in items):
                         items.append({'id': str(uuid.uuid4()), 'type': 'userMessage', 'text': text,
                                       'clientId': req.get('clientId'), 'delivery': 'accepted', 'local': True})
-                    items.extend([
-                        {'id': str(uuid.uuid4()), 'type': 'appNotice', 'local': True,
-                         'text': 'Workspace ready: ' + destination + '. History and plan preserved.'}])
+                    items.append({'id': 'workspace-move-' + str(uuid.uuid4()), 'type': 'appNotice', 'local': True,
+                                  'text': 'Workspace ready: ' + destination + '. History and plan preserved.'})
                     t.pop('workspaceMovePending', None)
                     self.state.save()
                     return {'threadId': tid, 'cwd': destination, 'workspaceMove': result or {'mode': mode}, 'mode': mode,

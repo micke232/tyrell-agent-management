@@ -423,25 +423,26 @@ class Dashboard:
                     self.panel, self.panel_scroll = "HUB SETTINGS", 0
                 if action in ("agent_setup", "setup_import"):
                     self.setup.saved(result)
+                workspace_moved = (
+                    action in ("send", "workspace_move", "continue_checkout")
+                    and isinstance(result.get("workspaceMove"), dict)
+                    and isinstance(result.get("files"), dict)
+                    and isinstance(result.get("cwd"), str)
+                )
                 if action == "send":
                     pending = self.pending_messages.get(params.get("clientId"))
                     if pending:
-                        pending["delivery"] = result.get("deliveryState") or ("steered" if params.get("wasActive") else "queued")
+                        pending["delivery"] = (result.get("deliveryState")
+                            or (result.get("delivery") if isinstance(result.get("delivery"), str) else None)
+                            or ("steered" if params.get("wasActive") else "queued"))
                     key = "thread:" + params["threadId"]
                     if self.drafts.get(key) == params["text"]:
                         self.drafts.pop(key, None)
-                    if result.get("delivery"):
-                        self.files.locations[key] = result["files"]
-                        self.view, self.focus = "files", "history"
-                        self.files.picker = self.files.detail = None
-                        self.files.index = self.files.scroll = 0
-                        thread = self.data.get("threads", {}).get(params["threadId"], {})
-                        thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
-                        thread.pop("agentWorktree", None)
-                        self.notice = "Changes delivered · Session continues in the current checkout"
-                if result.get("workspaceMove"):
+                if workspace_moved:
                     key = "thread:" + params["threadId"]
                     self.files.locations[key] = result["files"]
+                    self.files.picker = self.files.detail = None
+                    self.files.index = self.files.scroll = 0
                     thread = self.data.get("threads", {}).get(params["threadId"], {})
                     thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
                     if result.get('mode') == 'worktree':
@@ -451,21 +452,18 @@ class Dashboard:
                     self.view, self.focus = "files", "history"
                     self.notice = "Workspace ready: " + result["cwd"]
                 if action == "continue_checkout":
-                    key = "thread:" + result["threadId"]
-                    thread = self.data.get("threads", {}).get(result["threadId"], {})
-                    thread.update(cwd=result["cwd"], setupCwd=result["cwd"])
-                    thread.pop("agentWorktree", None)
-                    self.files.locations.pop(key, None)
+                    key = "thread:" + params["threadId"]
                     self.wizard = None
                     self.buffer = self.drafts.get(key, "")
                     self.cursor = len(self.buffer)
-                    self.notice = "Session continues in " + result["cwd"] + " · Branch: " + result["branch"]
+                    if not workspace_moved and result.get("unchanged"):
+                        self.notice = "Workspace unchanged: " + result["cwd"]
                 notices = {"send": "", "plan": "Task planned · /start begins work",
                                "start": "Task running in its own worktree", "settings": "Model saved for the next turn",
                                "prepare_review": "Local review requested · see Chat for the result", "respond": "Response sent", "interrupt": "Interrupt requested", "select": "Chat selected · Tab changes focus",
                                "app_settings": "Settings saved", "copilot_host": "GitHub host saved", "agent_setup": "Setup saved · applies to your next message", "setup_import": "Project profile imported",
                                "continue_checkout": self.notice}
-                if not (action == "send" and (result.get("delivery") or result.get("workspaceMove"))):
+                if not workspace_moved:
                     self.notice = notices.get(action, "Done")
                 if action in ("create_agent", "handoff"):
                     self.data.setdefault("threads", {})[result["threadId"]] = result["thread"]
